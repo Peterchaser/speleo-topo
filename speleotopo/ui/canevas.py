@@ -333,7 +333,7 @@ class Edition(Canevas):
         aide = {
             "selection": "Cliquer ou tracer un rectangle pour sélectionner (Ctrl : ajouter). Glisser : déplacer. Coins : agrandir. Rond : tourner. Double-clic : modifier un texte ou entrer dans un groupe.",
             "ligne": "Cliquer point par point, ou dessiner en maintenant le bouton. Entrée ou clic droit : terminer. Échap : quitter.",
-            "aire": "Dessiner le contour. Entrée ou clic droit : fermer l'aire.",
+            "aire": "Entourer largement la zone, même en débordant : le remplissage s'arrête aux parois. Entrée ou clic droit : fermer.",
             "point": "Cliquer pour poser le symbole ; glisser pour l'orienter.",
             "texte": "Cliquer à l'endroit du texte.",
             "fleche": "Cliquer ce qu'il faut désigner, puis l'endroit du texte.",

@@ -7,12 +7,15 @@ import re
 from dataclasses import replace
 from functools import lru_cache
 
+import shapely
+import shapely.affinity
 from PySide6.QtCore import QMarginsF, QPointF, QRectF, QSizeF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPageLayout, QPageSize, QPainter,
                            QPainterPath, QPdfWriter, QPen, QPolygonF, QTransform)
 
 from . import __version__
 from .modele import COUPE, Element, Planche, Projet, Vue, est_plan
+from .remplissage import PAROIS, limiter
 from .symboles import AIRES, BLEU, COULEURS_TD, INVERSES, LIGNES, NOIR, POINTS, ROUGE, SANS_LEGENDE, TABLES
 
 FORMATS = {"A4": (210, 297), "A3": (297, 420), "A2": (420, 594), "A1": (594, 841), "A0": (841, 1189)}
@@ -274,7 +277,8 @@ def _ligne(pt: Peintre, e: Element, path, mm, k=0.0):
     pt.tracer(p, couleur, .15)
 
 
-def _aire(pt: Peintre, e: Element, path, clip: QRectF):
+def _aire(pt: Peintre, e: Element, path, clip: QRectF, geo=None):
+    """`geo` : la même forme que `path`, en shapely, quand elle est déjà connue."""
     _, couleur, motif = AIRES.get(e.type, AIRES["autre"])
     couleur = e.couleur or couleur
     b = path.boundingRect()
@@ -310,20 +314,74 @@ def _aire(pt: Peintre, e: Element, path, clip: QRectF):
         qp.restore()
         pt.tracer(path, couleur, .15)
         return
-    pas = 3.6
+    _semer(pt, e, geo if geo is not None else _forme(path), motif, couleur, b, vis)
+
+
+# motif : (pas de la grille, rayon du symbole, tailles essayées du plus grand au plus petit), en mm
+_SEMIS = {"bloc": (3.5, 1.7, (1.1, .8, .55, .38)), "eboulis": (3.2, 1.75, (.9, .65, .45)), "galets": (1.7, .5, (1.0, .7)),
+          "sable": (1.35, .13, (1.0,)), "argile": (3.2, 1.4, (1.0, .65)), "coulee": (3.2, 1.6, (1.0, .65)),
+          "neige": (3.0, 1.15, (1.0, .6)), "glace": (3.0, 1.2, (1.0, .6))}
+
+
+def _semer(pt: Peintre, e: Element, geo, motif, couleur, b: QRectF, vis: QRectF):
+    """Répand les symboles d'un remplissage. Chacun tient en entier dans la
+    forme : près d'une paroi il est plus petit, ou absent."""
+    g = min(max(e.taille, .2), 10.0)
+    pas, rayon, tailles = _SEMIS[motif]
+    pas, rayon = pas * g, rayon * g
     i0, i1 = int((vis.left() - b.left()) // pas), int((vis.right() - b.left()) // pas)
     j0, j1 = int((vis.top() - b.top()) // pas), int((vis.bottom() - b.top()) // pas)
-    if (i1 - i0 + 1) * (j1 - j0 + 1) > 20000:
-        pt.tracer(path, couleur, .1, "points")
+    if (i1 - i0 + 1) * (j1 - j0 + 1) > 60000 or geo.is_empty:
         return
+    fixe = motif in ("argile", "coulee", "neige", "glace")
+    gigue = .35 if motif in ("sable", "galets") else .14
+    points = []
     for j in range(j0, j1 + 1):
         for i in range(i0, i1 + 1):
             rnd = random.Random(f"{e.id}/{i}/{j}")
-            x = b.left() + (i + .5 + .25 * rnd.uniform(-1, 1)) * pas
-            y = b.top() + (j + .5 + .25 * rnd.uniform(-1, 1)) * pas
-            if path.contains(QPointF(x, y)):
-                fixe = motif in ("argile", "coulee", "neige", "glace")
-                pt.symbole(x, y, motif, 0 if fixe else rnd.uniform(0, 360), rnd.uniform(.65, 1.15))
+            x = b.left() + (i + .5 + gigue * rnd.uniform(-1, 1)) * pas
+            y = b.top() + (j + .5 + gigue * rnd.uniform(-1, 1)) * pas
+            points.append((x, y, 0 if fixe else rnd.uniform(0, 360), rnd.uniform(.8, 1.0)))
+    xs, ys = [q[0] for q in points], [q[1] for q in points]
+    place = [0.0] * len(points)
+    for t in reversed(tailles):  # du plus petit au plus grand : la dernière taille qui tient l'emporte
+        dedans = geo.buffer(-(rayon * t + .3))  # .3 mm : demi-épaisseur de la paroi, et un filet de blanc
+        if dedans.is_empty:
+            continue
+        for n, ok in enumerate(shapely.contains_xy(dedans, xs, ys)):
+            if ok:
+                place[n] = t
+    if motif in ("sable", "galets"):  # grains isolés
+        p = QPainterPath()
+        for (x, y, _, f), t in zip(points, place):
+            if t:
+                r = rayon * t * f
+                p.addEllipse(QPointF(x, y), r, r)
+        pt.tracer(p, couleur, 0 if motif == "sable" else .18, fond=couleur if motif == "sable" else None)
+        return
+    for (x, y, a, f), t in zip(points, place):
+        if t:
+            pt.symbole(x, y, motif, a, t * f * g)
+
+
+def _forme(path: QPainterPath):
+    """Chemin Qt -> forme shapely, trous compris (règle pair-impair)."""
+    g = shapely.Polygon()
+    for p in path.toSubpathPolygons():
+        pts = [(q.x(), q.y()) for q in p]
+        if len(pts) > 3:
+            g = g.symmetric_difference(shapely.make_valid(shapely.Polygon(pts)))
+    return g
+
+
+def _chemin_forme(geo) -> QPainterPath:
+    p = QPainterPath()
+    for g in getattr(geo, "geoms", [geo]):
+        if g.geom_type == "Polygon" and not g.is_empty:
+            for anneau in (g.exterior, *g.interiors):
+                p.addPolygon(QPolygonF([QPointF(x, y) for x, y in anneau.coords]))
+                p.closeSubpath()
+    return p
 
 
 def largeur_texte(s, h, gras=False):
@@ -398,13 +456,40 @@ class Cache:
     """Chemins et emprises en mètres, recalculés seulement si l'élément change."""
 
     def __init__(self):
-        self._e, self._img = {}, {}
+        self._e, self._img, self._murs = {}, {}, {}
 
     def element(self, e: Element):
         c = self._e.get(e.id)
         if c is None or c[0] is not e:
             path = chemin(e.points, e.ferme or e.genre == "aire", e.lisse)
             c = self._e[e.id] = (e, path, path.controlPointRect())
+        return c[1], c[2]
+
+    def parois(self, projet, cadre):
+        """[(élément, polyligne)] des parois d'un cadre, recalculées seulement si l'une d'elles change."""
+        l = [e for e in projet.elements if e.genre == "ligne" and e.type in PAROIS and e.cadre == cadre]
+        c = self._murs.get(cadre)
+        if c is None or len(c[0]) != len(l) or any(x is not y for x, y in zip(c[0], l)):
+            lignes = [[(q.x(), q.y()) for p in self.element(e)[0].toSubpathPolygons() for q in p] for e in l]
+            boites = [self.element(e)[1] for e in l]
+            c = self._murs[cadre] = (l, list(zip(lignes, boites)), {})
+        return c
+
+    def remplissage(self, projet, e: Element):
+        """(chemin, forme) d'un remplissage arrêté aux parois, en mètres. Il suit les parois si elles bougent."""
+        _, murs, connus = self.parois(projet, e.cadre)
+        c = connus.get(e.id)
+        if c is None or c[0] is not e:
+            path, b = self.element(e)
+            m = .5 * max(b.width(), b.height())
+            proches = [l for l, z in murs if z.adjusted(-m, -m, m, m).intersects(b)]
+            contour = max(([(q.x(), q.y()) for q in p] for p in path.toSubpathPolygons()), key=len, default=[])
+            if e.libre or not proches or len(contour) < 4:
+                c = (e, path, None)
+            else:
+                geo = limiter(contour, proches)
+                c = (e, _chemin_forme(geo), geo)
+            connus[e.id] = c
         return c[1], c[2]
 
     def image(self, projet, nom):
@@ -462,7 +547,13 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
                 if e.texte:
                     pt.texte(x + 1.8, y + .9, e.texte, 2.2, halo=True)
             elif e.genre == "aire":
-                _aire(pt, e, vers_mm.map(path), clip)
+                if AIRES.get(e.type, AIRES["autre"])[2] == "noir":
+                    _aire(pt, e, vers_mm.map(path), clip)
+                    continue
+                path, geo = cache.remplissage(projet, e)
+                if geo is not None:
+                    geo = shapely.affinity.affine_transform(geo, [rep.k, 0, 0, -rep.k, vers_mm.dx(), vers_mm.dy()])
+                _aire(pt, e, vers_mm.map(path), clip, geo)
             else:
                 _ligne(pt, e, vers_mm.map(path), [rep.mm(p) for p in e.points], rep.k)
 

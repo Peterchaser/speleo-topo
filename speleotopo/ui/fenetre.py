@@ -873,6 +873,10 @@ class Fenetre(QMainWindow):
             if objet.genre == "ligne":
                 self._case(f, "Inverser le côté ou le sens", "inverse", objet)
                 self._case(f, "Ligne fermée", "ferme", objet)
+            if objet.genre == "aire" and AIRES.get(objet.type, AIRES["autre"])[2] != "noir":
+                if AIRES.get(objet.type, AIRES["autre"])[2] in rendu._SEMIS:
+                    self._nombre(f, "Taille des symboles ×", "taille", objet, .2, 10)
+                self._case(f, "Ignorer les parois (remplir tout le contour)", "libre", objet)
             if objet.genre in ("ligne", "aire"):
                 self._case(f, "Courbe lissée", "lisse", objet)
             if objet.genre in ("ligne", "aire", "texte"):

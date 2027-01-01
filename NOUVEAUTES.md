@@ -1,5 +1,9 @@
 # Nouveautés
 
+## 0.7.2
+- Les remplissages s'arrêtent aux parois et les suivent ; blocs et grains tiennent entièrement dans la galerie.
+- Taille des blocs et des grains réglable dans les propriétés du remplissage.
+
 ## 0.7.1
 - Épaisseur des traits : pour toutes les lignes d'un type (sous la liste des lignes), ou pour les lignes sélectionnées.
 

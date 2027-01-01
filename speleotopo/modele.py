@@ -103,6 +103,7 @@ class Element:
     epaisseur: float = 0.0  # mm sur le papier, choisie pour cette ligne ; 0 = celle de son type
     trait: float = 0.0  # épaisseur en mètres sur le terrain ; 0 = celle du type
     gras: bool = False
+    libre: bool = False  # remplissage qui ne s'arrête pas aux parois
     hauteur: float = 0.0  # texte : hauteur des majuscules en mètres ; 0 = taille fixe sur le papier
     groupe: str = ""  # éléments sélectionnés et déplacés ensemble
     scan: str = ""  # scan dont l'élément a été tiré : il suit son calage
