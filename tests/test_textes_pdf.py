@@ -42,16 +42,17 @@ def faire_pdf(chemin):
     stylo("black", .3, Qt.DashLine)
     q.drawLine(QPointF(60, 150), QPointF(90, 150))
     f = QFont("Liberation Sans")
-    f.setPixelSize(4)
+    f.setPixelSize(400)  # réduite ensuite : à 4 pixels, Windows arrondit la position des lettres
     q.setFont(f)
     q.setPen(QColor("black"))
-    q.drawText(QPointF(70, 100), "P12 Étroiture sévère")
-    q.drawText(QPointF(210, 30), "GROTTE FICTIVE")
-    q.save()
-    q.translate(120, 160)
-    q.rotate(-30)
-    q.drawText(QPointF(0, 0), "VIA LACTEA")
-    q.restore()
+    for x, y, angle, t in ((70, 100, 0, "P12 Étroiture sévère"), (210, 30, 0, "GROTTE FICTIVE"),
+                           (120, 160, -30, "VIA LACTEA")):
+        q.save()
+        q.translate(x, y)
+        q.rotate(angle)
+        q.scale(.01, .01)
+        q.drawText(QPointF(0, 0), t)
+        q.restore()
     q.end()
     return chemin.read_bytes()
 
