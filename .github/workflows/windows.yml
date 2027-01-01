@@ -25,9 +25,19 @@ jobs:
       - name: Essai de l'exécutable
         shell: pwsh
         run: |
-          $p = Start-Process dist\SpeleoTopo.exe -ArgumentList "--autotest" -PassThru
-          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "L'exécutable ne répond pas" }
-          if ($p.ExitCode -ne 0) { throw "Autotest en échec : $($p.ExitCode)" }
+          foreach ($mode in "windows", "offscreen") {
+            $env:QT_QPA_PLATFORM = $mode
+            $p = Start-Process dist\SpeleoTopo.exe -ArgumentList "--autotest", "$mode.log" -PassThru
+            $null = $p.Handle  # sans cela, ExitCode reste vide
+            $fini = $p.WaitForExit(100000)
+            Write-Host "--- $mode"
+            if (Test-Path "$mode.log") { Get-Content "$mode.log" -Encoding utf8 } else { Write-Host "aucun journal" }
+            if (-not $fini) {
+              Get-Process | Where-Object MainWindowTitle | Format-Table Name, MainWindowTitle | Out-String | Write-Host
+              Stop-Process -Name SpeleoTopo -Force
+            }
+            if ($mode -eq "windows" -and (-not $fini -or $p.ExitCode -ne 0)) { throw "Autotest en échec" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: SpeleoTopo-Windows

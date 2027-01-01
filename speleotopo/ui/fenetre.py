@@ -796,11 +796,29 @@ def autotest() -> int:
     return 0 if bon else 1
 
 
+def _autotest_journalise(journal: str):
+    """Sans console, une erreur ouvrirait une boîte de dialogue et bloquerait
+    le contrôle : tout part dans un journal, et un blocage y laisse sa trace."""
+    import faulthandler
+    with open(journal, "w", encoding="utf-8", buffering=1) as f:
+        faulthandler.dump_traceback_later(60, exit=True, file=f)
+        code = 1
+        try:
+            app = QApplication(sys.argv)
+            f.write(f"affichage : {app.platformName()}\n")
+            code = autotest()
+            f.write(f"résultat : {code}\n")
+        except BaseException:
+            f.write(traceback.format_exc())
+        faulthandler.cancel_dump_traceback_later()
+    os._exit(code)
+
+
 def main():
+    if "--autotest" in sys.argv:
+        _autotest_journalise(sys.argv[sys.argv.index("--autotest") + 1])
     app = QApplication(sys.argv)
     app.setApplicationName("SpéléoTopo")
-    if "--autotest" in sys.argv:
-        sys.exit(autotest())
     f = Fenetre()
     sys.excepthook = lambda *e: f.erreur_inattendue("".join(traceback.format_exception(*e)))
     f.show()
