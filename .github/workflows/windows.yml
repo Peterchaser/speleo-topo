@@ -50,12 +50,16 @@ jobs:
           $p = Start-Process installe\SpeleoTopo.exe -ArgumentList "--essai-maj","http://127.0.0.1:8123/" -WorkingDirectory installe -PassThru
           $null = $p.Handle
           $fini = $p.WaitForExit(120000)
-          for ($i = 0; $i -lt 60 -and -not (Select-String -Path installe\relance.log -Pattern "résultat" -Encoding utf8 -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
-          Get-Content installe\maj.log, installe\relance.log -Encoding utf8
+          function Relance { if (Test-Path installe\relance.log) { "$(Get-Content installe\relance.log -Encoding utf8 -Raw)" } else { "" } }
+          for ($i = 0; $i -lt 60 -and -not (Relance).Contains("résultat"); $i++) { Start-Sleep 1 }
+          Write-Host "--- mise à jour"
+          if (Test-Path installe\maj.log) { Get-Content installe\maj.log -Encoding utf8 }
+          Write-Host "--- nouvelle version relancée"
+          Write-Host (Relance)
           Get-ChildItem installe | Format-Table Name, Length
           Stop-Process $s
           if (-not $fini -or $p.ExitCode -ne 0) { throw "La mise à jour a échoué" }
-          if (-not (Select-String -Path installe\relance.log -Pattern "résultat : 0" -Encoding utf8 -Quiet)) { throw "La nouvelle version ne se relance pas" }
+          if (-not (Relance).Contains("résultat : 0")) { throw "La nouvelle version ne se relance pas" }
           if (-not (Test-Path installe\SpeleoTopo.exe.ancien) -or (Test-Path installe\SpeleoTopo.exe.nouveau)) { throw "Fichiers inattendus" }
       - uses: actions/upload-artifact@v4
         with:
