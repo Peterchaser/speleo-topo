@@ -614,6 +614,7 @@ class Fenetre(QMainWindow):
             k = min(200 / 72, 12000 / max(t.width(), t.height(), 1))
             brut = doc.render(page, (t * k).toSize())
             im = QImage(brut.size(), QImage.Format_RGB32)
+            doc.close()
             im.fill(Qt.white)
             qp = QPainter(im)
             qp.drawImage(0, 0, brut)
@@ -784,11 +785,13 @@ def autotest() -> int:
                                                f.projet.planches[0].vues[0].id))
     f.actualiser()
     f.grab()
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         f.projet.enregistrer(os.path.join(d, "t.speleo"))
         Projet.ouvrir(os.path.join(d, "t.speleo"))
         pdf = os.path.join(d, "t.pdf")
         rendu.exporter_pdf(f.projet, pdf)
+        os.replace(pdf, pdf + "2")  # échoue sous Windows si l'export garde le fichier ouvert
+        pdf += "2"
         from PySide6.QtPdf import QPdfDocument
         doc = QPdfDocument()
         bon = doc.load(pdf) == QPdfDocument.Error.None_ and doc.pageCount() == 2
