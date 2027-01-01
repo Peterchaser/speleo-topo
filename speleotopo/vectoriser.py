@@ -27,12 +27,14 @@ class Trait:
     angle: float = 0.0  # degrés, sens horaire
     hauteur: float = 0.0  # d'une majuscule
     etendue: float = 0.0  # longueur du texte
+    bloc: int = 0  # numéro de l'encadré gardé d'où il vient
 
 
 @dataclass
 class Encadre:
     rect: tuple  # x0, y0, x1, y1
     exclu: bool = True  # contenu ignoré (cartouche, vue annexe)
+    annexe: bool = True  # indépendant du dessin ; faux pour un rectangle de renvoi posé sur la galerie
 
 
 @dataclass
@@ -116,7 +118,7 @@ def analyser(gris, sensibilite=0.5, mini=1.0, couleurs=None) -> Analyse:
                        (teinte, float(np.clip(epaisseur_trait(teinte), 1.5, e)))]
     for encre_c, ec in couches:
         _vectoriser_couche(res, encre_c, ec, f, lignes_cadre, bord, encre_c is not travail)
-    res.encadres = [Encadre(tuple(float(v / f) for v in r), x) for r, x in encadres]
+    res.encadres = [Encadre(tuple(float(v / f) for v in r), x, x) for r, x in encadres]
     _mesurer(res, travail, f, e)
     if couleurs is not None:
         for t in res.traits:
@@ -868,7 +870,7 @@ def depuis_pdf(page, gris) -> Analyse:
         t.points = [tuple(q) for q in p.tolist()]
         t.largeur, t.hauteur, t.etendue = t.largeur * k, t.hauteur * k, t.etendue * k
         res.traits.append(t)
-    res.encadres = [Encadre(tuple(float(v) for v in r), x) for r, x in encadres]
+    res.encadres = [Encadre(tuple(float(v) for v in r), x, x) for r, x in encadres]
     return res
 
 
@@ -894,6 +896,23 @@ def choisir(res: Analyse, ecritures=True, exclusions=()):
         dedans = lambda z: z[0] <= c[0] <= z[2] and z[1] <= c[1] <= z[3]
         if not any(dedans(z) for z in zones):
             garde.append(t)
+    # un encadré gardé forme un bloc : il se sélectionne et se déplace d'une pièce
+    for t in garde:
+        t.bloc = 0
+    for n, x in enumerate(res.encadres, 1):
+        if x.exclu or not x.annexe:
+            continue
+        m = .01 * max(x.rect[2] - x.rect[0], x.rect[3] - x.rect[1]) + 2 * res.epaisseur
+        cadre = False
+        for t in garde:
+            p = np.array(t.points)
+            a, b = p.min(0), p.max(0)
+            if a[0] > x.rect[0] - m and a[1] > x.rect[1] - m and b[0] < x.rect[2] + m and b[1] < x.rect[3] + m:
+                t.bloc = n
+                cadre |= bool(t.classe != "texte" and (b - a >= np.subtract(x.rect[2:], x.rect[:2]) - 2 * m).all())
+        if not cadre:  # le trait de l'encadré avait été retiré avec les cadres
+            g, h, d, b = x.rect
+            garde.append(Trait([(g, h), (d, h), (d, b), (g, b)], "trait", True, largeur=res.epaisseur, bloc=n))
     return garde
 
 

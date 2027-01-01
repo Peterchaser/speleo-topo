@@ -10,7 +10,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QT
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDockWidget, QFileDialog, QFormLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-                               QMessageBox, QProgressDialog, QPushButton, QStackedWidget, QTabWidget, QToolBar, QTreeWidget,
+                               QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabWidget, QToolBar, QTreeWidget,
                                QTreeWidgetItem, QWidget)
 
 from .. import __version__, maj, pdfvec, rendu, therion, topodroid
@@ -67,6 +67,8 @@ class Fenetre(QMainWindow):
         self.modele.cheminement.connect(self.fin_cheminement)
         self.modele.points_scan.connect(self.fin_points_scan)
         self.feuille.detail_choisi.connect(self.creer_detail)
+        self.feuille.zone_choisie.connect(lambda z: self.creer_detail(self.feuille.active, z))
+        self.feuille.cartouche.connect(lambda: self.proteger(self.editer_infos))
         self._docks()
         self._menus()
         self.secours = QTimer(self, interval=180_000)
@@ -108,7 +110,13 @@ class Fenetre(QMainWindow):
         self.addDockWidget(Qt.LeftDockWidgetArea, d2)
         self.props = QDockWidget("Propriétés")
         self.props.setObjectName("proprietes")
-        self.props.setMinimumWidth(270)
+        # largeur indépendante du contenu : sinon chaque sélection décalerait le dessin sous le curseur
+        self.defile = QScrollArea()
+        self.defile.setWidgetResizable(True)
+        self.defile.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.defile.setMinimumWidth(310)
+        self.defile.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.props.setWidget(self.defile)
         self.addDockWidget(Qt.RightDockWidgetArea, self.props)
 
     def _action(self, menu, texte, f, touche=None, aide=""):
@@ -138,6 +146,12 @@ class Fenetre(QMainWindow):
         m = b.addMenu("&Édition")
         self._action(m, "Annuler", self.annuler, "Ctrl+Z")
         self._action(m, "Refaire", self.refaire, "Ctrl+Y")
+        m.addSeparator()
+        for nom, methode, touche in (("Grouper", "grouper", "Ctrl+G"), ("Dégrouper", "degrouper", "Ctrl+Shift+G"),
+                                     ("Sélectionner tout le bloc", "choisir_bloc", "B"),
+                                     ("Dupliquer", "dupliquer", "Ctrl+D")):
+            self._action(m, nom, lambda x=methode: getattr(self.canevas(), x)(), touche)
+        self._action(m, "Tout sélectionner", self.tout_selectionner, "Ctrl+A")
         m.addSeparator()
         self._action(m, "Informations du projet…", self.editer_infos)
         m = b.addMenu("&Topographie")
@@ -298,7 +312,8 @@ class Fenetre(QMainWindow):
                 it = l.currentItem() or l.item(0)
                 type_ = it.data(Qt.UserRole)
                 l.setCurrentItem(it)
-        if outil in ("ligne", "aire", "point", "cheminement") and self.canevas() is self.feuille:
+        sur_feuille = self.canevas() is self.feuille
+        if sur_feuille and (outil == "cheminement" or (outil in ("ligne", "aire", "point") and not self.feuille.active)):
             self.montrer_modele(self.modele.cadre)
         if outil == "cheminement" and self.modele.cadre != PLAN:
             self.montrer_modele(PLAN)
@@ -315,12 +330,47 @@ class Fenetre(QMainWindow):
         self.feuille.montrer(id_)
         self.activer("selection")
 
+    def tout_selectionner(self):
+        c = self.canevas()
+        if c is self.modele or c.active:
+            self.activer("selection")
+            c.choisir({e.id for e in self.projet.elements if e.cadre == c.cadre})
+
     def cadrer(self):
         self.canevas().ajuster()
 
     def _afficher(self, champ, v):
         self.modele.affichage = replace(self.modele.affichage, **{champ: v})
         self.modele.update()
+
+    def _rafraichir_selection(self):
+        l = self.canevas().elements_sel()
+        self.montrer_proprietes(None if not l else l[0] if len(l) == 1 else tuple(l))
+
+    def menu_selection(self, pos):
+        """Menu du clic droit sur une sélection."""
+        c, m = self.canevas(), QMenu(self)
+        l = c.elements_sel()
+        if len(l) == 1 and l[0].genre in ("texte", "fleche", "cote", "point"):
+            m.addAction("Modifier le texte", lambda: c.editer_texte(l[0]))
+        m.addAction("Sélectionner tout le bloc", lambda: self.proteger(c.choisir_bloc))
+        if len(l) > 1:
+            m.addAction("Grouper", c.grouper)
+        if any(e.groupe for e in l):
+            m.addAction("Dégrouper", c.degrouper)
+        m.addAction("Dupliquer", c.dupliquer)
+        m.addSeparator()
+        m.addAction("Supprimer", c.supprimer)
+        m.exec(pos)
+
+    def _transformation(self, f):
+        """Agrandir et tourner avec des valeurs exactes."""
+        k, a = dlg.nombre_champ(1, .01, 1000, 3), dlg.nombre_champ(0, -360, 360, 1, "°")
+        b = QPushButton("Appliquer")
+        b.clicked.connect(lambda: self.proteger(lambda: self.canevas().agrandir(k.value(), a.value())))
+        f.addRow("Agrandir ×", k)
+        f.addRow("Tourner de", a)
+        f.addRow(b)
 
     def _couleurs_topodroid(self, v):
         self.modele.topodroid = v
@@ -330,6 +380,8 @@ class Fenetre(QMainWindow):
         p = self.projet
         if self.canevas() is self.feuille and not self.feuille.planche():
             self.pile.setCurrentWidget(self.modele)
+        if self.feuille.active and not self.feuille.vue_active():
+            self.feuille.active = ""  # vue supprimée, ou création annulée
         r = p.reseau
         nom = os.path.basename(p.chemin) if p.chemin else "sans nom"
         self.setWindowTitle(f"{'• ' if p.modifie else ''}{p.infos.titre} ({nom}) - SpéléoTopo")
@@ -354,10 +406,11 @@ class Fenetre(QMainWindow):
         if r.pos:
             self.pos_texte.setText(f"Développement {r.developpement:.0f} m, dénivelé {r.denivele:.0f} m")
         if isinstance(self.selection, tuple):
-            self.montrer_proprietes(tuple(self.modele.elements_lot()) or None)
+            self._rafraichir_selection()
+        elif isinstance(self.selection, Element) and self.selection.cadre != "feuille":
+            self._rafraichir_selection()
         elif isinstance(self.selection, (Vue, Element)):
-            self.montrer_proprietes(self.canevas().objet() if self.canevas() is self.feuille
-                                    else self.modele.element_choisi())
+            self.montrer_proprietes(self.feuille.objet() if self.canevas() is self.feuille else None)
         elif not isinstance(self.selection, (Planche, Scan)):
             self.montrer_proprietes(None)
         self.modele.update()
@@ -422,6 +475,11 @@ class Fenetre(QMainWindow):
             f.addRow(b)
         elif isinstance(objet, tuple):
             f.addRow(QLabel(f"<b>{len(objet)} éléments</b>"))
+            self._transformation(f)
+            b = QPushButton("Dégrouper" if all(e.groupe for e in objet) else "Grouper")
+            b.clicked.connect(lambda: self.canevas().degrouper() if all(e.groupe for e in objet)
+                              else self.canevas().grouper())
+            f.addRow(b)
             genres = {e.genre for e in objet}
             if len(genres) == 1 and (g := genres.pop()) in TABLES:
                 c = QComboBox()
@@ -443,7 +501,7 @@ class Fenetre(QMainWindow):
                 h.editingFinished.connect(lambda: self._modifier_lot("hauteur", h.value()))
                 f.addRow("Hauteur des lettres", h)
             b = QPushButton("Supprimer ces éléments")
-            b.clicked.connect(lambda: self.modele.supprimer())
+            b.clicked.connect(lambda: self.canevas().supprimer())
             f.addRow(b)
         elif isinstance(objet, Element):
             if objet.origine:
@@ -471,6 +529,11 @@ class Fenetre(QMainWindow):
                             {"": "(le plus proche)"} | {r.nom: r.nom for r in self.projet.releves}, objet)
         elif isinstance(objet, Vue):
             f.addRow(QLabel("<b>Vue</b>"))
+            if objet.cadre != "projection":
+                b = QPushButton("Modifier le contenu de la vue")
+                b.setToolTip("Ou double-cliquer dans la vue")
+                b.clicked.connect(lambda: self.feuille.activer_vue(self.feuille.objet()))
+                f.addRow(b)
             self._saisie(f, "Titre", "titre", objet)
             e = QLineEdit(f"1:{rendu.nombre(objet.echelle)}")
             e.editingFinished.connect(lambda: self.proteger(
@@ -487,6 +550,10 @@ class Fenetre(QMainWindow):
             self._choix(f, "Format", "format", {k: k for k in rendu.FORMATS}, objet)
             self._case(f, "Paysage", "paysage", objet)
             self._case(f, "Légende", "legende", objet)
+            if objet.decor:
+                b = QPushButton("Remettre titres, nord et légende en place")
+                b.clicked.connect(lambda: self._modifier("decor", ()))
+                f.addRow(b)
         elif isinstance(objet, Scan):
             f.addRow(QLabel("<b>Scan</b>"))
             self._saisie(f, "Nom", "nom", objet)
@@ -497,8 +564,9 @@ class Fenetre(QMainWindow):
                 b = QPushButton(t)
                 b.clicked.connect(lambda _, g=g: self.proteger(g))
                 f.addRow(b)
-        ancien = self.props.widget()
-        self.props.setWidget(w)
+        w.setMaximumWidth(self.defile.viewport().width())
+        ancien = self.defile.takeWidget()
+        self.defile.setWidget(w)
         if ancien:
             ancien.deleteLater()
 
@@ -534,7 +602,7 @@ class Fenetre(QMainWindow):
         if valeur is None or (champ == "type" and not valeur):
             return
         self.projet.memoriser()
-        ids = self.modele.lot
+        ids = set(self.canevas().sel)
         self.projet.elements = [replace(e, **{champ: valeur}) if e.id in ids else e for e in self.projet.elements]
         QTimer.singleShot(0, self.actualiser)
 
@@ -581,9 +649,9 @@ class Fenetre(QMainWindow):
         self.projet, self.selection = projet, None
         for c in (self.modele, self.feuille):
             c.cache = rendu.Cache()
-            c.choisi = None
-        self.modele.lot = set()
-        self.modele.points, self.modele.original = [], None
+            c.fermer_editeur()
+            c.sel, c.entre, c.points, c.geste = set(), "", [], None
+        self.feuille.quoi, self.feuille.active = None, ""
         self.modele.cadre = PLAN
         self.pile.setCurrentWidget(self.modele)
         self.actualiser()
@@ -634,7 +702,8 @@ class Fenetre(QMainWindow):
         if not f():
             self.statusBar().showMessage(vide, 3000)
         self.selection = None
-        self.modele.lot = set()
+        for c in (self.modele, self.feuille):
+            c.sel = set()
         self.actualiser()
 
     def annuler(self):

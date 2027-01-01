@@ -47,6 +47,26 @@ Un squelette tracé sur un scan donne une longueur approximative, limitée par l
    réciproque (« A, feuille 2 »). Format et échelle sont automatiques ou imposés, de A4 à A0.
 3. *Fichier > Exporter le PDF*.
 
+## Modifier
+
+Avec l'outil *Sélection*, dans le plan comme sur une planche :
+
+| Geste | Effet |
+|---|---|
+| Clic, ou rectangle | sélectionner (Ctrl : ajouter) ; un groupe vient entier |
+| Glisser | déplacer (Maj : tout droit) ; flèches du clavier : au pixel |
+| Coin | agrandir en gardant les proportions (Maj : depuis le centre) |
+| Rond du haut | tourner (Maj : par pas de 15°) |
+| Double-clic | modifier un texte, ou entrer dans un groupe |
+| B | étendre la sélection à tout le bloc |
+| Ctrl+G, Ctrl+Maj+G, Ctrl+D | grouper, dégrouper, dupliquer |
+| Clic droit | menu |
+
+Sur une planche, un clic prend la vue entière : ses **coins** agrandissent le dessin (l'échelle affichée et la barre
+suivent), ses **côtés** la recadrent sans changer l'échelle. Un **double-clic** l'active (cadre rouge) pour modifier son
+contenu ; ces changements valent aussi pour le plan et les autres feuilles. Échap, ou un clic dehors, en sort. Un
+double-clic sur le cartouche ouvre les informations du projet.
+
 Molette : zoom. Bouton du milieu, ou Espace + glisser : déplacer. F : tout cadrer. Échap : sélection.
 Alt : suspendre l'accrochage.
 

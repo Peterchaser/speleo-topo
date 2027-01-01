@@ -60,16 +60,102 @@ def elements_du_scan(projet: Projet, scan: Scan, traits, lisse=True) -> list:
              "texte": ("texte", "texte")}
     metre = abs(complex(*scan.transfo[:2]))  # mètres par pixel
     tourne = math.degrees(cmath.phase(complex(*scan.transfo[:2])))
-    res = []
+    res, groupes = [], {}
     for t in traits:
         genre, type_ = types[t.classe]
         if len(t.points) < {"aire": 3, "ligne": 2, "texte": 1}[genre]:
             continue
         res.append(Element(nouvel_id(), genre, type_, tuple(pixel_vers_monde(scan, p) for p in t.points),
-                           scan.cadre, scan.releve, ferme=t.ferme, lisse=genre == "ligne" and lisse, texte=t.texte,
+                           scan.cadre, scan.releve, ferme=t.ferme, lisse=genre == "ligne" and lisse and len(t.points) > 4, texte=t.texte,
                            angle=redresser(t.angle - tourne) if genre == "texte" else 0.0,
-                           couleur=t.couleur, trait=t.largeur * metre, hauteur=t.hauteur * metre, scan=scan.id))
+                           couleur=t.couleur, trait=t.largeur * metre, hauteur=t.hauteur * metre, scan=scan.id,
+                           groupe=groupes.setdefault(t.bloc, nouvel_id()) if t.bloc else ""))
     return res
+
+
+# --- déplacer, agrandir, tourner --------------------------------------------------
+def transformer(e: Element, A: complex, B: complex, y_bas=False) -> Element:
+    """z -> A z + B. Épaisseurs, textes et symboles suivent l'agrandissement.
+    `y_bas` : coordonnées de feuille (y vers le bas)."""
+    k, tourne = abs(A), math.degrees(cmath.phase(A))
+    z = [A * complex(*p) + B for p in e.points]
+    plus = {}
+    if abs(tourne) > 1e-9 and e.genre in ("texte", "point"):
+        plus["angle"] = (e.angle + (tourne if y_bas else -tourne) + 180) % 360 - 180
+    if abs(k - 1) > 1e-12:
+        plus |= {"trait": e.trait * k, "hauteur": e.hauteur * k}
+        if e.genre != "ligne" and not e.hauteur:
+            plus["taille"] = min(max(e.taille * k, .05), 200)
+    return replace(e, points=tuple((c.real, c.imag) for c in z), **plus)
+
+
+def boite(elements, echelle):
+    """(xmin, ymin, xmax, ymax) en mètres, textes et symboles compris."""
+    xs, ys = [], []
+    for e in elements:
+        pts = rendu.contour_texte(e, echelle) if e.genre == "texte" else e.points
+        if e.genre == "point":
+            r = 1.5 * e.taille * echelle / 1000
+            (x, y), pts = e.points[0], ()
+            xs += (x - r, x + r)
+            ys += (y - r, y + r)
+        xs.extend(p[0] for p in pts)
+        ys.extend(p[1] for p in pts)
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+
+def bloc(projet: Projet, e: Element, echelle) -> set:
+    """Tout ce qui va avec cet élément : son groupe ; sinon le contenu du plus
+    petit rectangle dessiné qui l'entoure ; sinon ce qui le touche de proche en proche."""
+    if e.groupe:
+        return {x.id for x in projet.elements if x.groupe == e.groupe}
+    tous = [x for x in projet.elements if x.cadre == e.cadre]
+    boites = {x.id: boite([x], echelle) for x in tous}
+    dans = lambda a, b, m: a[0] >= b[0] - m and a[1] >= b[1] - m and a[2] <= b[2] + m and a[3] <= b[3] + m
+    rects = []
+    for x in tous:
+        if x.genre in ("ligne", "aire") and len(x.points) < 12 and (x.ferme or math.dist(x.points[0], x.points[-1]) < 1e-6):
+            b = boites[x.id]
+            aire = abs(sum(p[0] * q[1] - q[0] * p[1] for p, q in zip(x.points, x.points[1:] + x.points[:1]))) / 2
+            if aire > .97 * (b[2] - b[0]) * (b[3] - b[1]) > 0:
+                rects.append((aire, b))
+    for _, r in sorted(rects):
+        m = .01 * max(r[2] - r[0], r[3] - r[1])
+        ids = {i for i, b in boites.items() if dans(b, r, m)}
+        if e.id in ids and len(ids) > 1:
+            return ids
+    g = boite(tous, echelle)
+    pas = max(.012 * math.hypot(g[2] - g[0], g[3] - g[1]), 1e-6)
+    cases, occupe = {}, {}
+    for x in tous:
+        pts = list(x.points) + ([x.points[0]] if x.ferme else [])
+        c = set()
+        for p, q in zip(pts, pts[1:] or pts):
+            n = int(math.dist(p, q) / pas) + 1
+            c |= {(int((p[0] + (q[0] - p[0]) * i / n) // pas), int((p[1] + (q[1] - p[1]) * i / n) // pas))
+                  for i in range(n + 1)}
+        occupe[x.id] = c
+        for k in c:
+            cases.setdefault(k, []).append(x.id)
+    vus, pile = {e.id}, [e.id]
+    while pile:
+        for i, j in occupe[pile.pop()]:
+            for a in (-1, 0, 1):
+                for b in (-1, 0, 1):
+                    for y in cases.get((i + a, j + b), ()):
+                        if y not in vus:
+                            vus.add(y)
+                            pile.append(y)
+    return vus
+
+
+def arrondir_echelle(e: float) -> float:
+    """Échelle lisible : usuelle si elle est toute proche, sinon deux chiffres significatifs."""
+    proche = min(rendu.ECHELLES, key=lambda x: abs(x / e - 1))
+    if abs(proche / e - 1) < .025:
+        return float(proche)
+    p = 10 ** (math.floor(math.log10(e)) - 1)
+    return max(1.0, round(e / p) * p)
 
 
 # --- squelette tracé sur un scan ------------------------------------------------

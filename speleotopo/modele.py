@@ -89,6 +89,7 @@ class Element:
     couleur: str = ""  # vide = celle du type
     trait: float = 0.0  # épaisseur en mètres sur le terrain ; 0 = celle du type
     hauteur: float = 0.0  # texte : hauteur des majuscules en mètres ; 0 = taille fixe sur le papier
+    groupe: str = ""  # éléments sélectionnés et déplacés ensemble
     scan: str = ""  # scan dont l'élément a été tiré : il suit son calage
 
 
@@ -135,6 +136,7 @@ class Planche:
     vues: tuple = ()
     annotations: tuple = ()  # Element, points en mm sur la feuille
     legende: bool = True
+    decor: tuple = ()  # (clé, dx, dy, grandeur) : titres, nord, barre, légende déplacés ; grandeur 0 = masqué
 
 
 @dataclass(frozen=True)

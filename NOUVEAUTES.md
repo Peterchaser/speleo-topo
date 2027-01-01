@@ -1,5 +1,11 @@
 # Nouveautés
 
+## 0.5.0
+- Tout se sélectionne, se déplace, s'agrandit et se tourne avec les poignées orange.
+- Double-clic sur un texte : le modifier directement sur le dessin.
+- Encadrés (cartouche, vue annexe) pris d'un seul clic ; grouper, dégrouper, dupliquer.
+- Planches : double-clic dans une vue pour modifier son contenu ; titres, nord et légende déplaçables.
+
 ## 0.4.1
 - PDF dessiné : lignes, couleurs, épaisseurs et textes repris exactement.
 - Scans : petits traits, galets et flèches de couleur conservés.

@@ -323,6 +323,18 @@ def largeur_texte(s, h, gras=False):
     return max(fm.horizontalAdvance(l) for l in s.split("\n")) * h / 72
 
 
+def contour_texte(e: Element, echelle):
+    """Les quatre coins d'un texte, en mètres."""
+    m = echelle / 1000
+    h = e.hauteur or 2.4 * e.taille * m
+    lignes = (e.texte or "?").split("\n")
+    l, bas = largeur_texte(e.texte or "?", h), -(len(lignes) - 1) * h * 135 / 72 - .25 * h
+    a = math.radians(e.angle)
+    u, v = (math.cos(a), -math.sin(a)), (math.sin(a), math.cos(a))
+    x, y = e.points[0]
+    return [(x + s * u[0] + t * v[0], y + s * u[1] + t * v[1]) for s, t in ((0, h), (l, h), (l, bas), (0, bas))]
+
+
 def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = None, k=0.0):
     """`bord` : sur une planche, les textes sont ramenés à l'intérieur de la vue."""
     h = e.hauteur * k if e.hauteur and k else 2.4 * e.taille
@@ -522,8 +534,22 @@ def rect_detail(parent: Vue, enfant: Vue) -> QRectF:
     return QRectF(a[0], a[1], l * r.k, h * r.k)
 
 
-def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mini=0.0):
+def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mini=0.0) -> dict:
+    """Renvoie la boîte (mm) de chaque élément d'habillage déplaçable."""
     pt = Peintre(qp, mini)
+    boites, reglages = {}, {c: (dx, dy, k) for c, dx, dy, k in pl.decor}
+
+    def deco(cle, r: QRectF, tracer):
+        dx, dy, k = reglages.get(cle, (0.0, 0.0, 1.0))
+        if k <= 0:
+            return
+        boites[cle] = QRectF(r.x() + dx, r.y() + dy, r.width() * k, r.height() * k)
+        qp.save()
+        qp.translate(r.x() + dx, r.y() + dy)
+        qp.scale(k, k)
+        qp.translate(-r.x(), -r.y())
+        tracer()
+        qp.restore()
     L, H = taille_feuille(pl)
     numeros = {v.id: i + 1 for i, p in enumerate(projet.planches) for v in p.vues}
     reperes = projet.reperes_details()
@@ -536,13 +562,14 @@ def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mi
             if enfant.parent == v.id and enfant.cadre == v.cadre:
                 _renvoi(pt, rect_detail(v, enfant), reperes[enfant.id], numeros[enfant.id], r)
         qp.restore()
-        _habillage_vue(pt, v, r, reperes.get(v.id), numeros.get(v.parent))
+        _habillage_vue(pt, v, r, reperes.get(v.id), numeros.get(v.parent), deco)
     for e in pl.annotations:
         _annotation(pt, e, e.points)
     if pl.legende:
-        _legende(pt, projet, pl)
+        _legende(pt, projet, pl, deco)
     _cadre_feuille(pt, L, H)
     _cartouche(pt, projet, pl, L, H)
+    return boites
 
 
 def _renvoi(pt, z: QRectF, lettre, feuille, limite):
@@ -553,28 +580,41 @@ def _renvoi(pt, z: QRectF, lettre, feuille, limite):
     pt.texte(x, y, f"{lettre}  (feuille {feuille})", 2.4, BLEU, gras=True, halo=True)
 
 
-def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent):
+def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent, deco):
     if lettre:
         pt.rect(r, BLEU, .35)
     y = r.bottom() + 4.5
     titre = f"DÉTAIL {lettre}" + (f" : {v.titre}" if v.titre else "") if lettre else v.titre
-    x = r.left()
-    if titre:
-        x += pt.texte(x, y, titre, 3.2, gras=True) + 3
+    x0 = r.left()
+    saut = largeur_texte(titre, 3.2, True) + 3 if titre else 0
     info = f"Éch. 1:{nombre(v.echelle)}"
     if feuille_parent:
         info += f"  (repéré feuille {feuille_parent})"
     elif v.cadre == "projection":
         info += f"  (vue vers {v.azimut:.0f}°)"
-    pt.texte(x, y, info, 2.4)
-    _barre_echelle(pt, r.right(), y, v.echelle, r.width())
+
+    def bandeau():
+        if titre:
+            pt.texte(x0, y, titre, 3.2, gras=True)
+        pt.texte(x0 + saut, y, info, 2.4)
+    deco("titre:" + v.id, QRectF(x0, y - 3.4, saut + largeur_texte(info, 2.4), 4.4), bandeau)
+    # la barre se déplace mais ne s'agrandit pas : elle deviendrait fausse
+    m, l = _longueur_barre(v.echelle, r.width())
+    lb = l + largeur_texte(f"{nombre(m)} m", 2.2) + largeur_texte("0", 2.2) + 2.5
+    deco("echelle:" + v.id, QRectF(r.right() - lb, y - 2.6, lb, 3.4),
+         lambda: _barre_echelle(pt, r.right(), y, v.echelle, r.width()))
     if v.cadre == PLAN:
-        _nord(pt, r.right() - 6, r.top() + 4)
+        deco("nord:" + v.id, QRectF(r.right() - 8.6, r.top() + 4, 5.2, 15.4),
+             lambda: _nord(pt, r.right() - 6, r.top() + 4))
+
+
+def _longueur_barre(echelle, largeur):
+    m = pas_rond(min(50, largeur / 3) * echelle / 1000)
+    return m, m * 1000 / echelle
 
 
 def _barre_echelle(pt, droite, y, echelle, largeur):
-    m = pas_rond(min(50, largeur / 3) * echelle / 1000)
-    l = m * 1000 / echelle
+    m, l = _longueur_barre(echelle, largeur)
     w = pt.texte(droite, y, f"{nombre(m)} m", 2.2, ancre="d")
     x = droite - w - 1.5 - l
     for i in range(4):
@@ -592,7 +632,7 @@ def _nord(pt, x, y):
     pt.texte(x, y + 15, "N", 3, gras=True, ancre="c", halo=True)
 
 
-def _legende(pt, projet, pl):
+def _legende(pt, projet, pl, deco):
     utilises = {"point": set(), "ligne": set(), "aire": set()}
     for v in pl.vues:
         if v.dessin:
@@ -614,24 +654,28 @@ def _legende(pt, projet, pl):
     if largeur < 45:
         return
     x0, y0 = MARGE + 3, H - MARGE - HAUT_CARTOUCHE + 5
-    pt.texte(x0, y0, "LÉGENDE", 2.6, gras=True)
     lignes, col = 7, 46
     places = lignes * max(1, int(largeur // col))
-    for n, (g, t, nom) in enumerate(entrees[:places]):
-        x, y = x0 + n // lignes * col, y0 + 5 + n % lignes * 4.8
-        if g == "point":
-            pt.symbole(x + 4, y - .8, t, taille=.95)
-        else:
-            e = Element("legende", g, t, ((x, y + .8), (x + 8, y + .8), (x + 8, y - 2.4), (x, y - 2.4)),
-                        ferme=True)
-            if g == "aire":
-                _aire(pt, e, chemin(e.points, True), QRectF(x - 1, y - 4, 12, 8))
+
+    def tracer():
+        pt.texte(x0, y0, "LÉGENDE", 2.6, gras=True)
+        for n, (g, t, nom) in enumerate(entrees[:places]):
+            x, y = x0 + n // lignes * col, y0 + 5 + n % lignes * 4.8
+            if g == "point":
+                pt.symbole(x + 4, y - .8, t, taille=.95)
             else:
-                l = Element("legende", g, t, ((x, y - .8), (x + 8, y - .8)))
-                _ligne(pt, l, chemin(l.points), l.points)
-        _ajuste(pt, x + 10, y, f"{nom} (TopoDroid)" if nom else TABLES[g][t][0], 1.9, col - 11)
-    if len(entrees) > places:
-        pt.texte(x0 + 22, y0, f"({len(entrees) - places} symboles non affichés, faute de place)", 1.8)
+                e = Element("legende", g, t, ((x, y + .8), (x + 8, y + .8), (x + 8, y - 2.4), (x, y - 2.4)),
+                            ferme=True)
+                if g == "aire":
+                    _aire(pt, e, chemin(e.points, True), QRectF(x - 1, y - 4, 12, 8))
+                else:
+                    l = Element("legende", g, t, ((x, y - .8), (x + 8, y - .8)))
+                    _ligne(pt, l, chemin(l.points), l.points)
+            _ajuste(pt, x + 10, y, f"{nom} (TopoDroid)" if nom else TABLES[g][t][0], 1.9, col - 11)
+        if len(entrees) > places:
+            pt.texte(x0 + 22, y0, f"({len(entrees) - places} symboles non affichés, faute de place)", 1.8)
+    n = min(len(entrees), places)
+    deco("legende", QRectF(x0, y0 - 3, math.ceil(n / lignes) * col, 6 + min(n, lignes) * 4.8), tracer)
 
 
 def _cadre_feuille(pt, L, H):
