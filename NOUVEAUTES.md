@@ -1,5 +1,12 @@
 # Nouveautés
 
+## 0.6.0
+- Un détail peut montrer un autre dessin que la zone repérée : choisir « Montrer » en créant le détail.
+- Couper, copier, coller entre le plan et les planches, et d'une planche à l'autre.
+- Insérer un dessin dans une planche ; masquer des éléments dans une seule vue.
+- Donner sa vraie échelle à un dessin qui a sa propre barre.
+- Développement et dénivelé peuvent être saisis dans les informations du projet.
+
 ## 0.5.0
 - Tout se sélectionne, se déplace, s'agrandit et se tourne avec les poignées orange.
 - Double-clic sur un texte : le modifier directement sur le dessin.

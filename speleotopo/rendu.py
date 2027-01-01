@@ -11,7 +11,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPageLa
                            QPainterPath, QPdfWriter, QPen, QPolygonF, QTransform)
 
 from . import __version__
-from .modele import COUPE, PLAN, Element, Planche, Projet, Vue
+from .modele import COUPE, Element, Planche, Projet, Vue, est_plan
 from .symboles import AIRES, BLEU, COULEURS_TD, INVERSES, LIGNES, NOIR, POINTS, ROUGE, SANS_LEGENDE, TABLES
 
 FORMATS = {"A4": (210, 297), "A3": (297, 420), "A2": (420, 594), "A1": (594, 841), "A0": (841, 1189)}
@@ -335,6 +335,11 @@ def contour_texte(e: Element, echelle):
     return [(x + s * u[0] + t * v[0], y + s * u[1] + t * v[1]) for s, t in ((0, h), (l, h), (l, bas), (0, bas))]
 
 
+def _claire(couleur) -> bool:
+    """Un texte blanc est écrit sur un fond noir : un halo blanc l'effacerait."""
+    return bool(couleur) and QColor(couleur).lightness() > 200
+
+
 def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = None, k=0.0):
     """`bord` : sur une planche, les textes sont ramenés à l'intérieur de la vue."""
     h = e.hauteur * k if e.hauteur and k else 2.4 * e.taille
@@ -350,7 +355,7 @@ def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = 
         return g if ancre == "g" else g + w
     if e.genre == "texte":
         x, y = mm[0]
-        pt.texte(rentrer(x) if not e.angle else x, y, e.texte or "?", h, e.couleur or NOIR, angle=e.angle, halo=True)
+        pt.texte(rentrer(x) if not e.angle else x, y, e.texte or "?", h, e.couleur or NOIR, angle=e.angle, halo=not _claire(e.couleur))
     elif e.genre == "fleche" and len(mm) > 1:  # points : bout de la flèche, puis texte
         bout, pied = mm[0], mm[1]
         pt.fleche(pied, bout)
@@ -427,8 +432,9 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
     fin = pt.mini < 2.5  # vu de très loin à l'écran, motifs et symboles sont illisibles
     elements = []
     if v.cadre != "projection":
+        caches = set(v.caches)
         for e in projet.elements:
-            if e.cadre == v.cadre:
+            if e.cadre == v.cadre and e.id not in caches:
                 path, boite = cache.element(e)
                 if boite.adjusted(-1e-3, -1e-3, 1e-3, 1e-3).intersects(visible):
                     elements.append((e, path))
@@ -491,6 +497,11 @@ def pas_rond(metres):
     return max(m * b for m in (1, 2, 5) if m * b <= metres * (1 + 1e-9))
 
 
+def nombre_echelle(e):
+    """Trois chiffres significatifs suffisent à une échelle affichée."""
+    return nombre(float(f"{e:.3g}"))
+
+
 def nombre(x):
     return f"{x:,.10g}".replace(",", " ").replace(".", ",")
 
@@ -529,6 +540,10 @@ def repere_vue(v: Vue) -> Repere:
 def rect_detail(parent: Vue, enfant: Vue) -> QRectF:
     """Zone couverte par le détail, en mm dans la vue parente."""
     r = repere_vue(parent)
+    if enfant.repere:
+        x0, y0, x1, y1 = enfant.repere
+        a = r.mm((x0, y1))
+        return QRectF(a[0], a[1], (x1 - x0) * r.k, (y1 - y0) * r.k)
     l, h = enfant.dim[0] * enfant.echelle / 1000, enfant.dim[1] * enfant.echelle / 1000
     a = r.mm((enfant.centre[0] - l / 2, enfant.centre[1] + h / 2))
     return QRectF(a[0], a[1], l * r.k, h * r.k)
@@ -559,7 +574,8 @@ def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mi
         qp.setClipRect(r, Qt.IntersectClip)
         dessiner_contenu(pt, projet, v, repere_vue(v), r, cache, planche=True)
         for p2, enfant in projet.toutes_vues():
-            if enfant.parent == v.id and enfant.cadre == v.cadre:
+            if enfant.parent == v.id and (enfant.repere or enfant.cadre == v.cadre):
+                boites["repere:" + enfant.id] = rect_detail(v, enfant)
                 _renvoi(pt, rect_detail(v, enfant), reperes[enfant.id], numeros[enfant.id], r)
         qp.restore()
         _habillage_vue(pt, v, r, reperes.get(v.id), numeros.get(v.parent), deco)
@@ -587,7 +603,7 @@ def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent, deco):
     titre = f"DÉTAIL {lettre}" + (f" : {v.titre}" if v.titre else "") if lettre else v.titre
     x0 = r.left()
     saut = largeur_texte(titre, 3.2, True) + 3 if titre else 0
-    info = f"Éch. 1:{nombre(v.echelle)}"
+    info = f"Éch. 1:{nombre_echelle(v.echelle)}"
     if feuille_parent:
         info += f"  (repéré feuille {feuille_parent})"
     elif v.cadre == "projection":
@@ -601,9 +617,11 @@ def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent, deco):
     # la barre se déplace mais ne s'agrandit pas : elle deviendrait fausse
     m, l = _longueur_barre(v.echelle, r.width())
     lb = l + largeur_texte(f"{nombre(m)} m", 2.2) + largeur_texte("0", 2.2) + 2.5
-    deco("echelle:" + v.id, QRectF(r.right() - lb, y - 2.6, lb, 3.4),
-         lambda: _barre_echelle(pt, r.right(), y, v.echelle, r.width()))
-    if v.cadre == PLAN:
+    fin = x0 + saut + largeur_texte(info, 2.4)
+    yb = y if r.right() - lb > fin + 3 else y + 4.5  # sous le titre s'il n'y a pas la place à côté
+    deco("echelle:" + v.id, QRectF(r.right() - lb, yb - 2.6, lb, 3.4),
+         lambda: _barre_echelle(pt, r.right(), yb, v.echelle, r.width()))
+    if est_plan(v.cadre):
         deco("nord:" + v.id, QRectF(r.right() - 8.6, r.top() + 4, 5.2, 15.4),
              lambda: _nord(pt, r.right() - 6, r.top() + 4))
 
@@ -639,8 +657,9 @@ def _legende(pt, projet, pl, deco):
             r = repere_vue(v)
             z = rect_vue(v)
             a, b = r.monde((z.left(), z.bottom())), r.monde((z.right(), z.top()))
+            caches = set(v.caches)
             for e in projet.elements:
-                if e.cadre == v.cadre and e.genre in utilises and any(
+                if e.cadre == v.cadre and e.genre in utilises and e.id not in caches and any(
                         a[0] <= x <= b[0] and a[1] <= y <= b[1] for x, y in e.points):
                     if (e.genre, e.type) not in SANS_LEGENDE:
                         # un symbole personnel de TopoDroid garde son nom
@@ -736,10 +755,10 @@ def _cartouche(pt, projet, pl, L, H):
     _ajuste(pt, x + 3, y + 37, i.notes, 2, c1 - 6)
     ech = {v.echelle for v in pl.vues}
     num = next((n + 1 for n, q in enumerate(projet.planches) if q.id == pl.id), 1)
-    cases = [(c1, c2, 0, "Développement", f"{nombre(round(res.developpement))} m" if res.pos else "non mesuré"),
-             (c2, l, 0, "Dénivelé", f"{nombre(round(res.denivele))} m" if res.pos else "non mesuré"),
+    cases = [(c1, c2, 0, "Développement", i.developpement or (f"{nombre(round(res.developpement))} m" if res.pos else "non mesuré")),
+             (c2, l, 0, "Dénivelé", i.denivele or (f"{nombre(round(res.denivele))} m" if res.pos else "non mesuré")),
              (c1, c2, 10.5, "Dessin", i.dessin), (c2, l, 10.5, "Date", i.dates),
-             (c1, c2, 21, "Échelle", f"1:{nombre(ech.pop())}" if len(ech) == 1 else "voir les vues"),
+             (c1, c2, 21, "Échelle", f"1:{nombre_echelle(ech.pop())}" if len(ech) == 1 else "voir les vues"),
              (c2, l, 21, "Format", pl.format),
              (c1, c2, 31.5, "Logiciel", f"SpéléoTopo {__version__}"),
              (c2, l, 31.5, "Feuille", f"{num} / {max(1, len(projet.planches))}")]

@@ -95,9 +95,41 @@ class DialoguePlanche(Dialogue):
         self.form.addRow("Format", self.format)
         self.form.addRow("Échelle", self.echelle)
 
+    def proposer_contenu(self, choix):
+        """`choix` : [(libellé, valeur)]. Un détail peut montrer un autre dessin que celui où il est repéré."""
+        self.contenu = QComboBox()
+        for nom, v in choix:
+            self.contenu.addItem(nom, v)
+        self.contenu.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.contenu.setMinimumContentsLength(48)
+        self.form.insertRow(0, "Montrer", self.contenu)
+
+        def adapter(_=0):
+            libre = (self.contenu.currentData() or ("",))[0] != "vue"
+            for w in (self.nom, self.format, self.echelle):
+                w.setEnabled(libre)
+        self.contenu.currentIndexChanged.connect(adapter)
+        adapter()
+
     def valeurs(self):
         f = self.format.currentText()
         return self.nom.text().strip(), None if f == "Automatique" else f, lire_echelle(self.echelle.currentText())
+
+
+class DialogueListe(Dialogue):
+    """Un choix dans une liste, avec un nom facultatif."""
+
+    def __init__(self, parent, titre, explication, choix, etiquette="Dessin"):
+        super().__init__(parent, titre, explication)
+        self.liste = QComboBox()
+        for nom, v in choix:
+            self.liste.addItem(nom, v)
+        self.liste.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.liste.setMinimumContentsLength(48)
+        self.form.addRow(etiquette, self.liste)
+
+    def valeur(self):
+        return self.liste.currentData()
 
 
 def lire_echelle(s: str):

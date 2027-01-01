@@ -23,6 +23,18 @@ VERSION_FICHIER = 1
 PLAN, COUPE = "plan", "coupe"
 
 
+def est_plan(cadre: str) -> bool:
+    """Le plan, ou un espace de dessin séparé vu en plan (« plan:Vue générale »)."""
+    return cadre == PLAN or cadre.startswith(PLAN + ":")
+
+
+def nom_cadre(cadre: str) -> str:
+    if cadre in (PLAN, COUPE):
+        return {PLAN: "Plan", COUPE: "Coupe développée"}[cadre]
+    nom = cadre.split(":", 1)[1] if cadre.startswith((PLAN + ":", COUPE + ":")) else cadre
+    return nom[:1].upper() + nom[1:]
+
+
 def nouvel_id() -> str:
     return uuid.uuid4().hex[:12]
 
@@ -117,7 +129,9 @@ class Vue:
     pos: tuple  # mm, coin haut gauche
     dim: tuple  # mm
     titre: str = ""
-    parent: str = ""  # vue d'où ce détail est extrait
+    parent: str = ""  # vue où ce détail est repéré
+    repere: tuple = ()  # zone repérée dans le parent (xmin, ymin, xmax, ymax) ; vide = la zone même du détail
+    caches: tuple = ()  # éléments masqués dans cette vue seulement
     azimut: float = 0.0  # pour cadre « projection »
     squelette: bool = True
     stations: bool = False
@@ -148,6 +162,8 @@ class Infos:
     dates: str = ""
     societe: str = ""
     notes: str = ""
+    developpement: str = ""  # saisis à la main, à défaut de squelette
+    denivele: str = ""
 
 
 LISTES = {"releves": Releve, "liens": Lien, "fixes": Fixe, "elements": Element,
@@ -234,6 +250,15 @@ class Projet:
         """Plan, coupe, puis les sections rencontrées."""
         autres = sorted({e.cadre for e in self.elements} | {s.cadre for s in self.scans})
         return [PLAN, COUPE] + [c for c in autres if c not in (PLAN, COUPE)]
+
+    def cadre_libre(self, nom: str, modele: str = PLAN) -> str:
+        """Nom d'un nouvel espace de dessin, du même genre (plan ou coupe) que `modele`."""
+        genre = PLAN if est_plan(modele) else COUPE
+        nom = nom.replace(":", " ").strip() or "Dessin"
+        pris, base, n = {nom_cadre(c).lower() for c in self.cadres()}, nom, 2
+        while nom.lower() in pris:
+            nom, n = f"{base} {n}", n + 1
+        return f"{genre}:{nom}"
 
     def nom_libre(self, nom: str) -> str:
         nom = nom.replace(":", "_").strip() or "releve"

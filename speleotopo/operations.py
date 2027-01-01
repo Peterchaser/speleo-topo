@@ -6,7 +6,8 @@ import math
 from dataclasses import replace
 
 from . import rendu, reseau
-from .modele import (COUPE, PLAN, Element, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, nouvel_id, redresser)
+from .modele import (COUPE, PLAN, Element, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, est_plan, nom_cadre,
+                     nouvel_id, redresser)
 
 
 # --- scans --------------------------------------------------------------------
@@ -244,8 +245,9 @@ def planche_squelette(projet: Projet, format_=None, echelle=None, cadre=PLAN, az
     pl = Planche(nouvel_id(), {PLAN: "Vue d'ensemble", COUPE: "Coupe développée d'ensemble"}.get(
         cadre, "Coupe projetée d'ensemble"), f, paysage, legende=False)
     z = rendu.zone_dessin(pl)
+    nom = "Plan" if est_plan(cadre) else "Coupe projetée" if cadre == "projection" else nom_cadre(cadre)
     v = Vue(nouvel_id(), cadre, ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), e, (z.x(), z.y()),
-            (z.width(), z.height() - 8), {PLAN: "Plan", COUPE: "Coupe développée"}.get(cadre, "Coupe projetée"),
+            (z.width(), z.height() - 8), nom,
             azimut=azimut, dessin=not fil, textes=not fil)
     return replace(pl, vues=(v,))
 
@@ -262,6 +264,153 @@ def planche_detail(projet: Projet, cadre, zone, titre, parent="", format_=None, 
     v = Vue(nouvel_id(), cadre, ((x0 + x1) / 2, (y0 + y1) / 2), e,
             (z.x() + (z.width() - l) / 2, z.y() + max(0, (z.height() - 14 - h) / 2)), (l, h), titre, parent)
     return replace(pl, vues=(v,))
+
+
+def visibles(projet: Projet, v: Vue) -> list:
+    """Éléments qu'une vue montre, même en partie."""
+    l, h = v.dim[0] * v.echelle / 2000, v.dim[1] * v.echelle / 2000
+    x0, y0, x1, y1 = v.centre[0] - l, v.centre[1] - h, v.centre[0] + l, v.centre[1] + h
+    caches, res = set(v.caches), []
+    for e in projet.elements:
+        if e.cadre == v.cadre and e.id not in caches:
+            xs, ys = [p[0] for p in e.points], [p[1] for p in e.points]
+            if min(xs) <= x1 and max(xs) >= x0 and min(ys) <= y1 and max(ys) >= y0:
+                res.append(e)
+    return res
+
+
+def vue_des_elements(projet: Projet, ids, pl: Planche, titre="", echelle=None) -> Vue:
+    """Vue qui ne montre que ces éléments, à la plus grande échelle usuelle qui
+    tient sur la feuille. Elle leur reste liée : modifier le dessin la met à jour."""
+    ids = set(ids)
+    l = [e for e in projet.elements if e.id in ids]
+    if not l:
+        raise ValueError("Rien à montrer : ce dessin est vide.")
+    if len({e.cadre for e in l}) > 1:
+        raise ValueError("Ces éléments viennent de plusieurs espaces de dessin.")
+    b = boite(l, echelle or 200)
+    m = .02 * max(b[2] - b[0], b[3] - b[1], .5)
+    larg, haut = b[2] - b[0] + 2 * m, b[3] - b[1] + 2 * m
+    z = rendu.zone_dessin(pl)
+    place = .6 if pl.vues else 1.0  # laisser de la place aux vues déjà posées
+    if not echelle:
+        mini = max(larg * 1000 / (z.width() * place), haut * 1000 / ((z.height() - 8) * place))
+        echelle = next((float(e) for e in rendu.ECHELLES if e >= mini), arrondir_echelle(mini * 1.05))
+    dim = (max(larg * 1000 / echelle, 15.0), max(haut * 1000 / echelle, 15.0))
+    c = z.center()
+    v = Vue(nouvel_id(), l[0].cadre, ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), echelle,
+            (c.x() - dim[0] / 2, max(z.top(), c.y() - 4 - dim[1] / 2)), dim, titre)
+    return replace(v, caches=tuple(e.id for e in visibles(projet, v) if e.id not in ids))
+
+
+def planche_des_elements(projet: Projet, ids, titre, format_=None, echelle=None) -> Planche:
+    ids = set(ids)
+    b = boite([e for e in projet.elements if e.id in ids], echelle or 200)
+    if not b:
+        raise ValueError("Rien à montrer : ce dessin est vide.")
+    f, paysage, e = rendu.choisir_page((b[2] - b[0]) * 1.05 + .5, (b[3] - b[1]) * 1.05 + .5, format_, echelle)
+    pl = Planche(nouvel_id(), titre, f, paysage)
+    return replace(pl, vues=(vue_des_elements(projet, ids, pl, titre, float(e)),))
+
+
+def dessins(projet: Projet) -> list:
+    """Ce qu'on peut montrer sur une planche : [(nom, ids)], du plus utile au plus large."""
+    res, noms = [], {s.id: s.nom for s in projet.scans}
+    for c in projet.cadres():
+        l = [e for e in projet.elements if e.cadre == c]
+        if not l:
+            continue
+        ou = "" if c == PLAN else f" ({nom_cadre(c)})"
+        groupes = {}
+        for e in l:
+            if e.groupe:
+                groupes.setdefault(e.groupe, []).append(e)
+        grands = {g: m for g, m in groupes.items() if len(m) > 2}
+        dans = {e.id for m in grands.values() for e in m}
+        sources = {e.scan for e in l if e.scan in noms}
+        for s in sorted(sources, key=lambda s: noms[s]):
+            ids = [e.id for e in l if e.scan == s and e.id not in dans]
+            if ids and len(ids) < len(l):
+                res.append((f"Dessin du scan « {noms[s]} »" + (", sans les blocs groupés" if grands else "") + ou, ids))
+        for m in grands.values():
+            t = max((e for e in m if e.genre == "texte"), key=lambda e: e.hauteur or e.taille, default=None)
+            nom = f"« {t.texte.splitlines()[0][:40]} »" if t and t.texte else f"de {len(m)} éléments"
+            res.append((f"Bloc {nom}{ou}", [e.id for e in m]))
+        res.append((f"Tout l'espace « {nom_cadre(c)} »", [e.id for e in l]))
+    return res
+
+
+def coller_elements(projet: Projet, elements, cadre, decalage=(0.0, 0.0), centre=None) -> list:
+    """Copies indépendantes, avec leurs propres identifiants et groupes."""
+    d = complex(*decalage)
+    if centre:
+        b = boite(elements, 200)
+        d = complex(centre[0] - (b[0] + b[2]) / 2, centre[1] - (b[1] + b[3]) / 2)
+    connus, groupes = {r.nom for r in projet.releves}, {}
+    return [replace(transformer(e, 1 + 0j, d), id=nouvel_id(), cadre=cadre,
+                    releve=e.releve if e.cadre == cadre and e.releve in connus else "",
+                    scan=e.scan if e.cadre == cadre else "",
+                    groupe=groupes.setdefault(e.groupe, nouvel_id()) if e.groupe else "") for e in elements]
+
+
+def separer(projet: Projet, ids, nom) -> str:
+    """Déplace des éléments dans leur propre espace de dessin. Les vues qui ne
+    montraient qu'eux les suivent ; les planches ne changent pas d'aspect."""
+    ids = set(ids)
+    source = {e.cadre for e in projet.elements if e.id in ids}
+    if len(source) != 1:
+        raise ValueError("Sélectionner d'abord des éléments d'un même espace de dessin.")
+    source = source.pop()
+    cadre = projet.cadre_libre(nom, source)
+    suivent = set()
+    for _, v in projet.toutes_vues():
+        if v.cadre == source:
+            vus = {e.id for e in visibles(projet, v)}
+            if vus and vus <= ids:
+                suivent.add(v.id)
+    changees = {v.id for _, v in projet.toutes_vues() if v.id in suivent}
+    # un détail repéré par sa propre zone garde son rectangle si seul l'un des deux change d'espace
+    for p, v in projet.toutes_vues():
+        parent = next((w for _, w in projet.toutes_vues() if w.id == v.parent), None)
+        if parent and not v.repere and parent.cadre == v.cadre and (parent.id in changees) != (v.id in changees):
+            l, h = v.dim[0] * v.echelle / 2000, v.dim[1] * v.echelle / 2000
+            remplacer_vue(projet, replace(v, repere=(v.centre[0] - l, v.centre[1] - h, v.centre[0] + l,
+                                                      v.centre[1] + h)))
+    projet.elements = [replace(e, cadre=cadre, releve="", scan="") if e.id in ids else e for e in projet.elements]
+    for _, v in projet.toutes_vues():
+        if v.id in changees:
+            remplacer_vue(projet, replace(v, cadre=cadre, caches=()))
+    return cadre
+
+
+def remplacer_vue(projet: Projet, n: Vue):
+    projet.planches = [replace(p, vues=tuple(n if v.id == n.id else v for v in p.vues))
+                       if any(v.id == n.id for v in p.vues) else p for p in projet.planches]
+
+
+def donner_taille_reelle(projet: Projet, ids, k: float, nom: str) -> str:
+    """Agrandit un dessin d'un facteur k pour que ses mètres soient vrais. S'il
+    partage son espace avec d'autres, il en est d'abord séparé. Sur les
+    planches, rien ne bouge : c'est l'échelle annoncée qui devient juste."""
+    ids = set(ids)
+    cadre = next(e.cadre for e in projet.elements if e.id in ids)
+    if any(e.cadre == cadre and e.id not in ids for e in projet.elements) or cadre in (PLAN, COUPE):
+        cadre = separer(projet, ids, nom)
+    b = boite([e for e in projet.elements if e.cadre == cadre], 200)
+    c = complex((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+    A, B = complex(k), c * (1 - k)
+    f = lambda x, y: ((A * complex(x, y) + B).real, (A * complex(x, y) + B).imag)
+    projet.elements = [transformer(e, A, B) if e.cadre == cadre else e for e in projet.elements]
+    cadres = {v.id: v.cadre for _, v in projet.toutes_vues()}
+    for _, v in projet.toutes_vues():
+        n = v
+        if v.cadre == cadre:
+            n = replace(n, centre=f(*v.centre), echelle=v.echelle * k)
+        if v.repere and cadres.get(v.parent) == cadre:
+            n = replace(n, repere=f(*v.repere[:2]) + f(*v.repere[2:]))
+        if n is not v:
+            remplacer_vue(projet, n)
+    return cadre
 
 
 def parent_par_defaut(projet: Projet, cadre, zone) -> str:

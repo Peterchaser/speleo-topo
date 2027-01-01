@@ -1,6 +1,7 @@
 """Fenêtre principale : arbre à gauche, zone graphique au centre, propriétés à droite."""
 from __future__ import annotations
 
+import math
 import os
 import sys
 import traceback
@@ -15,14 +16,13 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
 
 from .. import __version__, maj, pdfvec, rendu, therion, topodroid
 from .. import operations as op
-from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, nouvel_id
+from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, nom_cadre, nouvel_id
 from ..symboles import AIRES, LIGNES, POINTS, TABLES
 from . import dialogues as dlg
 from .canevas import CanevasModele, CanevasPlanche
 from .vectorisation import DialogueVectorisation
 
 FILTRE = "Projet SpéléoTopo (*.speleo)"
-NOMS_CADRES = {PLAN: "Plan", COUPE: "Coupe développée"}
 
 
 def icone(genre, code) -> QIcon:
@@ -50,6 +50,8 @@ class Fenetre(QMainWindow):
         super().__init__()
         self.projet = Projet()
         self.selection = None
+        self.presse = None  # presse-papiers : ("elements", liste, coupé) ou ("vue", vue, coupé) ou ("note", élément)
+        self.detail_attente = None  # détail dont il reste à tracer la zone
         self.pos_texte = QLabel()
         self.modele = CanevasModele(self)
         self.feuille = CanevasPlanche(self)
@@ -68,6 +70,7 @@ class Fenetre(QMainWindow):
         self.modele.points_scan.connect(self.fin_points_scan)
         self.feuille.detail_choisi.connect(self.creer_detail)
         self.feuille.zone_choisie.connect(lambda z: self.creer_detail(self.feuille.active, z))
+        self.feuille.ouvrir_detail.connect(self._ouvrir_detail)
         self.feuille.cartouche.connect(lambda: self.proteger(self.editer_infos))
         self._docks()
         self._menus()
@@ -147,6 +150,10 @@ class Fenetre(QMainWindow):
         self._action(m, "Annuler", self.annuler, "Ctrl+Z")
         self._action(m, "Refaire", self.refaire, "Ctrl+Y")
         m.addSeparator()
+        self._action(m, "Couper", self.couper, "Ctrl+X")
+        self._action(m, "Copier", self.copier, "Ctrl+C")
+        self._action(m, "Coller", self.coller, "Ctrl+V")
+        m.addSeparator()
         for nom, methode, touche in (("Grouper", "grouper", "Ctrl+G"), ("Dégrouper", "degrouper", "Ctrl+Shift+G"),
                                      ("Sélectionner tout le bloc", "choisir_bloc", "B"),
                                      ("Dupliquer", "dupliquer", "Ctrl+D")):
@@ -163,11 +170,17 @@ class Fenetre(QMainWindow):
         m.addSeparator()
         self._action(m, "Caler par la barre d'échelle…", self.caler_echelle)
         self._action(m, "Caler sur des points connus…", self.caler_points)
+        m.addSeparator()
+        self._action(m, "Donner sa vraie échelle à la sélection…", self.vraie_echelle)
+        self._action(m, "Mettre la sélection dans son propre espace…", self.separer_selection)
+        m.addSeparator()
         self._action(m, "Tracer le squelette sur le scan", lambda: self.activer("cheminement"))
         m = b.addMenu("&Planches")
         self._action(m, "Nouvelle vue d'ensemble (plan)…", lambda: self.nouvelle_planche(PLAN))
         self._action(m, "Nouvelle vue d'ensemble (coupe développée)…", lambda: self.nouvelle_planche(COUPE))
         self._action(m, "Nouvelle vue d'ensemble (coupe projetée)…", lambda: self.nouvelle_planche("projection"))
+        self._action(m, "Insérer un dessin dans cette planche…", self.inserer_dessin)
+        self._action(m, "Mettre la sélection sur une planche…", self.selection_sur_planche)
         self._action(m, "Créer un détail (tracer un rectangle)", lambda: self.activer("zone"), "D")
         m.addSeparator()
         self._action(m, "Monter la planche", lambda: self.deplacer_planche(-1))
@@ -305,6 +318,8 @@ class Fenetre(QMainWindow):
         return self.pile.currentWidget()
 
     def activer(self, outil, type_=""):
+        if outil != "zone":
+            self.detail_attente = None
         if outil in self.listes:
             l = self.listes[outil]
             self.palette_.setCurrentWidget(l)
@@ -315,7 +330,7 @@ class Fenetre(QMainWindow):
         sur_feuille = self.canevas() is self.feuille
         if sur_feuille and (outil == "cheminement" or (outil in ("ligne", "aire", "point") and not self.feuille.active)):
             self.montrer_modele(self.modele.cadre)
-        if outil == "cheminement" and self.modele.cadre != PLAN:
+        if outil == "cheminement" and self.modele.cadre != PLAN:  # le réseau ne vit que dans le plan
             self.montrer_modele(PLAN)
         self.boutons[outil].setChecked(True)
         self.canevas().choisir_outil(outil, type_)
@@ -334,7 +349,9 @@ class Fenetre(QMainWindow):
         c = self.canevas()
         if c is self.modele or c.active:
             self.activer("selection")
-            c.choisir({e.id for e in self.projet.elements if e.cadre == c.cadre})
+            v = c.vue_active() if c is self.feuille else None
+            c.choisir({e.id for e in (op.visibles(self.projet, v) if v else self.projet.elements)
+                       if e.cadre == c.cadre})
 
     def cadrer(self):
         self.canevas().ajuster()
@@ -360,8 +377,216 @@ class Fenetre(QMainWindow):
             m.addAction("Dégrouper", c.degrouper)
         m.addAction("Dupliquer", c.dupliquer)
         m.addSeparator()
+        m.addAction("Couper", lambda: self.proteger(self.couper))
+        m.addAction("Copier", lambda: self.proteger(self.copier))
+        if self.presse:
+            m.addAction("Coller", lambda: self.proteger(self.coller))
+        m.addAction("Mettre sur une planche…", lambda: self.proteger(self.selection_sur_planche))
+        if c is self.feuille:
+            m.addAction("Masquer dans cette vue", lambda: self.proteger(self.masquer_dans_vue))
+        m.addAction("Donner sa vraie échelle…", lambda: self.proteger(self.vraie_echelle))
+        m.addAction("Mettre dans son propre espace…", lambda: self.proteger(self.separer_selection))
+        m.addSeparator()
         m.addAction("Supprimer", c.supprimer)
         m.exec(pos)
+
+    def menu_planche(self, pos):
+        """Menu du clic droit sur une feuille."""
+        c, m = self.feuille, QMenu(self)
+        o = c.objet()
+        if isinstance(o, Vue):
+            if o.cadre != "projection":
+                m.addAction("Modifier le contenu de la vue", lambda: c.activer_vue(o))
+            s = m.addMenu("Envoyer vers la planche")
+            for i, pl in enumerate(self.projet.planches):
+                if pl.id != c.id:
+                    s.addAction(f"{i + 1}. {pl.nom}", lambda x=pl.id: self.proteger(self.envoyer_vue, o.id, x))
+            s.setEnabled(len(self.projet.planches) > 1)
+            if o.caches:
+                m.addAction("Réafficher les éléments masqués", lambda: self._modifier("caches", ()))
+        if o:
+            m.addAction("Couper", lambda: self.proteger(self.couper))
+            m.addAction("Copier", lambda: self.proteger(self.copier))
+        if self.presse:
+            m.addAction("Coller", lambda: self.proteger(self.coller))
+        m.addAction("Insérer un dessin…", lambda: self.proteger(self.inserer_dessin))
+        if c.quoi:
+            m.addSeparator()
+            m.addAction("Supprimer" if o else "Retirer", c.supprimer)
+        m.exec(pos)
+
+    # --- presse-papiers ---
+    def copier(self, coupe=False):
+        c = self.canevas()
+        if c is self.feuille and not c.active:
+            o = c.objet()
+            if o is None:
+                raise ValueError("Cliquer d'abord une vue ou un texte de la planche, ou double-cliquer dans une vue "
+                                 "pour prendre ce qu'elle contient.")
+            self.presse = ("vue" if isinstance(o, Vue) else "note", o, coupe)
+        else:
+            l = c.elements_sel()
+            if not l:
+                raise ValueError("Rien n'est sélectionné.")
+            self.presse = ("elements", l, coupe)
+        if coupe:
+            c.supprimer()
+        self.statusBar().showMessage("Copié. Ouvrir une planche ou un espace de dessin, puis Ctrl+V.")
+
+    def couper(self):
+        self.copier(True)
+
+    def coller(self):
+        if not self.presse:
+            raise ValueError("Rien à coller : copier d'abord quelque chose avec Ctrl+C.")
+        nature, o, coupe = self.presse
+        c, p = self.canevas(), self.projet
+        sur_feuille = c is self.feuille and not c.active
+        if nature == "elements" and not sur_feuille:
+            p.memoriser()
+            meme = not coupe and any(e.cadre == c.cadre for e in o)
+            milieu = c.vue_active().centre if c is self.feuille else c.monde(QRectF(c.rect()).center())
+            n = op.coller_elements(p, o, c.cadre, (c.metres(20), -c.metres(20)) if meme else (0, 0),
+                                   None if meme or (coupe and o[0].cadre == c.cadre) else milieu)
+            p.elements += n
+            self.activer("selection")
+            c.choisir({e.id for e in n})
+            self.actualiser()
+            return
+        if not sur_feuille:
+            raise ValueError("Une vue se colle sur une planche, pas dans un espace de dessin.")
+        pl = c.planche()
+        if nature == "elements":
+            presents = {e.id for e in p.elements}
+            p.memoriser()
+            if all(e.id in presents for e in o):  # vue liée au dessin d'origine
+                ids = [e.id for e in o]
+            else:  # coupé : le dessin s'installe dans son propre espace
+                n = op.coller_elements(p, o, p.cadre_libre("Dessin collé", o[0].cadre))
+                p.elements += n
+                ids = [e.id for e in n]
+            self._poser_vue(op.vue_des_elements(p, ids, pl))
+            return
+        p.memoriser()
+        if nature == "note":
+            n = replace(o, id=nouvel_id(), points=tuple((x + 5, y + 5) for x, y in o.points))
+            p.remplacer("planches", pl.id, replace(pl, annotations=pl.annotations + (n,)))
+            c.quoi = n.id
+            self.actualiser()
+            self.montrer_proprietes(n)
+            return
+        ids = {v.id for _, v in p.toutes_vues()}
+        garder = coupe and o.id not in ids  # déplacée : elle garde son repère et ses détails
+        self._poser_vue(o if garder else replace(o, id=nouvel_id(), parent="", repere=()))
+
+    def _poser_vue(self, v):
+        """Ajoute une vue à la planche ouverte ; l'historique est déjà mémorisé."""
+        c = self.feuille
+        pl = c.planche()
+        z = rendu.zone_dessin(pl)
+        occupe = {tuple(round(a) for a in w.pos) for w in pl.vues}
+        x = max(z.left(), min(v.pos[0], z.right() - v.dim[0]))
+        y = max(z.top(), min(v.pos[1], z.bottom() - 6 - v.dim[1]))
+        while (round(x), round(y)) in occupe:
+            x, y = x + 6, y + 6
+        v = replace(v, pos=(x, y))
+        self.projet.remplacer("planches", pl.id, replace(pl, vues=pl.vues + (v,)))
+        c.quoi = v.id
+        self.activer("selection")
+        self.actualiser()
+        self.montrer_proprietes(c.objet())
+
+    def envoyer_vue(self, vue, planche):
+        c, p = self.feuille, self.projet
+        v = next(x for x in c.planche().vues if x.id == vue)
+        p.memoriser()
+        c.remplacer(vue, None)
+        self.montrer_planche(planche)
+        self._poser_vue(v)
+
+    # --- mettre un dessin sur une planche ---
+    def inserer_dessin(self):
+        if self.canevas() is not self.feuille:
+            raise ValueError("Ouvrir d'abord la planche où mettre le dessin.")
+        self.feuille.desactiver()
+        choix = op.dessins(self.projet)
+        if not choix:
+            raise ValueError("Aucun dessin dans le projet.")
+        d = dlg.DialogueListe(self, "Insérer un dessin", "Il sera posé dans une nouvelle vue, à déplacer et agrandir "
+                              "ensuite. Pour n'en montrer qu'une partie, la sélectionner dans l'espace de dessin, "
+                              "Ctrl+C, puis Ctrl+V sur la planche.", choix)
+        if d.ok():
+            v = op.vue_des_elements(self.projet, d.valeur(), self.feuille.planche())
+            self.projet.memoriser()
+            self._poser_vue(v)
+
+    def _ids_selection(self):
+        ids = [e.id for e in self.canevas().elements_sel()]
+        if not ids:
+            raise ValueError("Sélectionner d'abord le dessin voulu (un clic, un rectangle, ou B pour tout le bloc).")
+        return ids
+
+    def selection_sur_planche(self):
+        ids = self._ids_selection()
+        choix = [("Nouvelle planche", "")] + [(f"{i + 1}. {x.nom}", x.id) for i, x in enumerate(self.projet.planches)]
+        d = dlg.DialogueListe(self, "Mettre sur une planche", f"{len(ids)} éléments. La vue restera liée au dessin.",
+                              choix, "Planche")
+        if not d.ok():
+            return
+        if d.valeur():
+            pl = next(x for x in self.projet.planches if x.id == d.valeur())
+            v = op.vue_des_elements(self.projet, ids, pl)
+            self.projet.memoriser()
+            self.montrer_planche(pl.id)
+            self._poser_vue(v)
+        else:
+            self._ajouter_planche(op.planche_des_elements(self.projet, ids, f"Zone {len(self.projet.planches) + 1}"))
+
+    def masquer_dans_vue(self):
+        c = self.feuille
+        v, ids = c.vue_active(), tuple(c.sel)
+        if v and ids:
+            self.projet.memoriser()
+            c.remplacer(v.id, replace(v, caches=v.caches + ids))
+            c.choisir(())
+            self.actualiser()
+            self.statusBar().showMessage("Masqué dans cette vue seulement. Clic droit sur la vue pour réafficher.")
+
+    def _ouvrir_detail(self, vue):
+        pl = next((p for p, v in self.projet.toutes_vues() if v.id == vue), None)
+        if pl:
+            self.montrer_planche(pl.id)
+
+    # --- dessins d'échelles différentes ---
+    def separer_selection(self):
+        ids = self._ids_selection()
+        nom, ok = QInputDialog.getText(self, "Espace de dessin", "Nom du nouvel espace :", text="Vue générale")
+        if ok:
+            self.projet.memoriser()
+            cadre = op.separer(self.projet, ids, nom)
+            self.montrer_modele(cadre)
+            self.actualiser()
+            self.modele.ajuster()
+
+    def vraie_echelle(self):
+        """Un plan réunit souvent des dessins d'échelles différentes, chacun avec sa barre."""
+        ids = self._ids_selection()
+        d = dlg.Dialogue(self, "Donner sa vraie échelle", "On cliquera les deux bouts de la barre d'échelle de ce "
+                         "dessin. Il ira dans son propre espace, à sa vraie taille. Les planches gardent leur aspect : "
+                         "seule l'échelle annoncée devient juste.")
+        lon = dlg.nombre_champ(1000, .1, 1e6, 1, " m")
+        nom = QLineEdit("Vue générale")
+        d.form.addRow("Longueur de la barre", lon)
+        d.form.addRow("Nom de l'espace", nom)
+        if not d.ok():
+            return
+        cadre = next(e.cadre for e in self.projet.elements if e.id == ids[0])
+        self.montrer_modele(cadre)
+        b = op.boite([e for e in self.projet.elements if e.id in set(ids)], self.modele.echelle)
+        self.modele.cadrer_sur(b)
+        self._calage = (None, ("dessin", ids, lon.value(), nom.text()))
+        self.modele.choisir_outil("points_scan", nb_points=2)
+        self.statusBar().showMessage("Cliquer les deux bouts de la barre d'échelle de ce dessin (molette : zoom).")
 
     def _transformation(self, f):
         """Agrandir et tourner avec des valeurs exactes."""
@@ -398,7 +623,7 @@ class Fenetre(QMainWindow):
                 it.setData(0, Qt.UserRole, donnees)
                 g.addChild(it)
             g.setExpanded(titre not in fermes)
-        groupe("Espaces de dessin", [(NOMS_CADRES.get(c, c.capitalize()), ("cadre", c)) for c in p.cadres()])
+        groupe("Espaces de dessin", [(nom_cadre(c), ("cadre", c)) for c in p.cadres()])
         groupe("Relevés", [(f"{x.nom}  [{x.origine}]", ("releve", x.nom)) for x in p.releves])
         groupe("Scans", [(x.nom + ("" if x.visible else "  (masqué)"), ("scan", x.id)) for x in p.scans])
         groupe("Planches", [(f"{i + 1}. {x.nom}  [{x.format}]", ("planche", x.id)) for i, x in enumerate(p.planches)])
@@ -716,10 +941,13 @@ class Fenetre(QMainWindow):
         d = dlg.Dialogue(self, "Informations du projet", "Ces textes remplissent le cartouche de chaque planche.")
         champs = {}
         for c, n in (("titre", "Nom de la cavité"), ("lieu", "Lieu"), ("equipe", "Topographes"),
-                     ("dessin", "Dessin"), ("dates", "Date"), ("societe", "Société"), ("notes", "Notes")):
+                     ("dessin", "Dessin"), ("dates", "Date"), ("societe", "Société"), ("notes", "Notes"),
+                     ("developpement", "Développement"), ("denivele", "Dénivelé")):
             champs[c] = QLineEdit(getattr(self.projet.infos, c))
             d.form.addRow(n, champs[c])
-        d.resize(520, 300)
+        for c in ("developpement", "denivele"):
+            champs[c].setPlaceholderText("calculé sur le squelette")
+        d.resize(520, 360)
         if d.ok():
             self.projet.memoriser()
             self.projet.infos = Infos(**{c: w.text().strip() for c, w in champs.items()})
@@ -903,6 +1131,19 @@ class Fenetre(QMainWindow):
 
     def _finir_calage(self, points):
         scan, methode = self._calage
+        if methode[0] == "dessin":
+            _, ids, metres, nom = methode
+            mesure = math.dist(*points)
+            if mesure < 1e-6:
+                raise ValueError("Les deux points sont confondus.")
+            self.projet.memoriser()
+            cadre = op.donner_taille_reelle(self.projet, ids, metres / mesure, nom)
+            self.montrer_modele(cadre)
+            self.selection = None
+            self.actualiser()
+            self.modele.ajuster()
+            self.statusBar().showMessage(f"Dessin à sa vraie taille, dans l'espace « {nom_cadre(cadre)} ».")
+            return
         px = [op.monde_vers_pixel(scan, p) for p in points]
         ecart = None
         if methode[0] == "echelle":
@@ -960,6 +1201,11 @@ class Fenetre(QMainWindow):
         self.montrer_proprietes(pl)
 
     def detail_depuis_modele(self, zone):
+        if self.detail_attente:
+            (parent, repere, nom, f, e), self.detail_attente = self.detail_attente, None
+            pl = op.planche_detail(self.projet, self.modele.cadre, zone, nom, parent, f, e)
+            self._ajouter_planche(replace(pl, vues=(replace(pl.vues[0], repere=repere),)))
+            return
         self.creer_detail(op.parent_par_defaut(self.projet, self.modele.cadre, zone), zone, self.modele.cadre)
 
     def creer_detail(self, parent, zone, cadre=None):
@@ -972,8 +1218,37 @@ class Fenetre(QMainWindow):
                                 "une nouvelle feuille et repérée sur la vue d'ensemble. Laisser le format en "
                                 "automatique et choisir l'échelle donne le plus petit format possible.",
                                 f"Zone {len(self.projet.planches) + 1}")
+        if parent:
+            lettres = self.projet.reperes_details()
+            d.proposer_contenu(
+                [("Cette zone, agrandie", ("zone",)),
+                 ("Une autre zone, que je trace ensuite dans le dessin", ("trace",))]
+                + [(nom, ("ids", ids)) for nom, ids in op.dessins(self.projet)]
+                + [(f"La vue « {v.titre or p.nom} » de la feuille {i + 1}", ("vue", v.id))
+                   for i, p in enumerate(self.projet.planches) for v in p.vues
+                   if v.id != parent and v.id not in lettres])
         if d.ok():
             nom, f, e = d.valeurs()
+            choix = d.contenu.currentData() if parent else ("zone",)
+            if choix[0] == "trace":
+                self.montrer_modele(PLAN)
+                self.activer("zone")
+                self.detail_attente = (parent, tuple(zone), nom or "Détail", f, e)
+                self.statusBar().showMessage("Tracer le rectangle de ce que le détail doit montrer. Un autre espace de "
+                                             "dessin se choisit dans l'arbre, à gauche.")
+                return
+            if choix[0] == "ids":
+                pl = op.planche_des_elements(self.projet, choix[1], nom or "Détail", f, e)
+                self._ajouter_planche(replace(pl, vues=(replace(pl.vues[0], parent=parent, repere=tuple(zone)),)))
+                return
+            if choix[0] == "vue":
+                v = next(v for _, v in self.projet.toutes_vues() if v.id == choix[1])
+                self.projet.memoriser()
+                op.remplacer_vue(self.projet, replace(v, parent=parent, repere=tuple(zone)))
+                self.activer("selection")
+                self.actualiser()
+                self.statusBar().showMessage("Zone repérée. Double-clic sur le bord du repère : ouvrir le détail.")
+                return
             self._ajouter_planche(op.planche_detail(self.projet, cadre, zone, nom or "Détail", parent, f, e))
 
     def deplacer_planche(self, sens):

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QPlainTextEdit, QWidget
 
 from .. import operations as op
 from .. import rendu
-from ..modele import PLAN, Element, Vue, nouvel_id
+from ..modele import PLAN, Element, Vue, est_plan, nouvel_id
 from ..rendu import Cache, Peintre, Repere
 
 VERT = "#138a4b"
@@ -231,6 +231,10 @@ class Edition(Canevas):
     def lot(self, v):
         self.sel = set(v)
 
+    def caches(self) -> set:
+        """Éléments invisibles ici, donc impossibles à prendre."""
+        return set()
+
     def elements_sel(self):
         return [e for e in self.projet.elements if e.id in self.sel and e.cadre == self.cadre] if self.sel else []
 
@@ -253,7 +257,7 @@ class Edition(Canevas):
         for e in self.elements_sel():
             if e.id not in ids:
                 ids |= op.bloc(self.projet, e, self.echelle)
-        self.choisir(ids)
+        self.choisir(ids - self.caches())
 
     # --- boîte de sélection ---
     def _boite_ecran(self):
@@ -361,9 +365,9 @@ class Edition(Canevas):
     def trouver(self, p):
         tol, trouve = self.metres(7), None
         zone = QRectF(p[0] - tol, p[1] - tol, 2 * tol, 2 * tol)
-        aire = None
+        aire, caches = None, self.caches()
         for e in reversed(self.projet.elements):
-            if e.cadre != self.cadre:
+            if e.cadre != self.cadre or e.id in caches:
                 continue
             path, boite = self.cache.element(e)
             if e.genre in ("point", "texte"):
@@ -564,7 +568,9 @@ class Edition(Canevas):
 
     def _avec_groupe(self, e):
         if e.groupe and e.groupe != self.entre:
-            return {x.id for x in self.projet.elements if x.groupe == e.groupe and x.cadre == self.cadre}
+            caches = self.caches()
+            return {x.id for x in self.projet.elements
+                    if x.groupe == e.groupe and x.cadre == self.cadre and x.id not in caches}
         return {e.id}
 
     def _commencer(self, nature, donnees):
@@ -677,7 +683,7 @@ class Edition(Canevas):
             if self.outil == "selection":
                 self._survol(ev.position())
             self.souris = self.accrocher(brut, ev) if self.outil != "selection" else brut
-        axe = ("E", "N") if self.cadre == PLAN else ("x", "z")
+        axe = ("E", "N") if est_plan(self.cadre) else ("x", "z")
         self.f.coordonnees(f"{axe[0]} {brut[0]:.1f}   {axe[1]} {brut[1]:.1f} m")
         if self.outil != "selection" or self.geste:
             self.update()
@@ -694,7 +700,8 @@ class Edition(Canevas):
             a, self.cadre_sel = self.cadre_sel[0], None
             if max(abs(a[0] - p[0]), abs(a[1] - p[1])) > self.metres(4):
                 z = QRectF(QPointF(*a), QPointF(*p)).normalized()
-                dedans = {e.id for e in self.projet.elements if e.cadre == self.cadre
+                caches = self.caches()
+                dedans = {e.id for e in self.projet.elements if e.cadre == self.cadre and e.id not in caches
                           and all(z.left() <= x <= z.right() and z.top() <= y <= z.bottom() for x, y in e.points)}
                 dedans |= {x for e in self.projet.elements if e.id in dedans for x in self._avec_groupe(e)}
                 self.choisir(self.sel | dedans)
@@ -791,6 +798,12 @@ class CanevasModele(Edition):
         qp.resetTransform()
         self._surimpression(qp)
 
+    def cadrer_sur(self, b):
+        l, h = max(b[2] - b[0], .1) * 1.15, max(b[3] - b[1], .1) * 1.15
+        self.centre = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+        self.z = min(max(self.width(), 50) / l, max(self.height(), 50) / h) * self.echelle / 1000
+        self.update()
+
     def _defiler(self, d):
         self.centre = (self.centre[0] - self.metres(d.x()), self.centre[1] + self.metres(d.y()))
 
@@ -807,6 +820,7 @@ class CanevasPlanche(Edition):
     légende... ; un double-clic dans une vue l'active pour modifier son contenu."""
     detail_choisi = Signal(str, tuple)  # vue, zone en mètres
     cartouche = Signal()
+    ouvrir_detail = Signal(str)
 
     def __init__(self, fenetre):
         super().__init__(fenetre)
@@ -815,7 +829,7 @@ class CanevasPlanche(Edition):
         self.quoi = None  # id de vue ou d'annotation, ou clé d'habillage
         self.active = ""  # vue dont on modifie le contenu
         self.boites = {}
-        self.geste_feuille = None  # (nature, point de départ, planche d'origine, données)
+        self.geste_feuille = None  # (nature, point de départ, planches d'origine, données)
 
     # --- vue active : mêmes outils que l'espace de dessin ---
     def vue_active(self):
@@ -843,6 +857,10 @@ class CanevasPlanche(Edition):
 
     def _defiler(self, d):
         self.haut += d
+
+    def caches(self):
+        v = self.vue_active()
+        return set(v.caches) if v else set()
 
     def activer_vue(self, v):
         self.fermer_editeur()
@@ -945,6 +963,9 @@ class CanevasPlanche(Edition):
         if o:
             return self._boite_annotation(o), o.genre != "cote", False
         if self.quoi in self.boites:
+            if self.quoi.startswith("repere:"):
+                v = next((v for _, v in self.projet.toutes_vues() if v.id == self.quoi[7:]), None)
+                return self.boites[self.quoi], bool(v and v.repere), False
             return self.boites[self.quoi], not self.quoi.startswith("echelle:"), False
         return None
 
@@ -996,6 +1017,9 @@ class CanevasPlanche(Edition):
             self.projet.memoriser()
             if self.objet():
                 self.remplacer(self.quoi, None)
+            elif self.quoi.startswith("repere:"):
+                v = next(v for _, v in self.projet.toutes_vues() if v.id == self.quoi[7:])
+                op.remplacer_vue(self.projet, replace(v, parent="", repere=()))
             else:
                 self._regler_decor(self.quoi, 0.0, 0.0, 0.0)
             self.quoi = None
@@ -1015,8 +1039,24 @@ class CanevasPlanche(Edition):
             self._deplacer(self.planche(), self.quoi, dx / self.z, dy / self.z)
             self.change.emit()
 
+    def _changer_repere(self, quoi, f):
+        """Rectangle qui situe un détail dans sa vue d'ensemble."""
+        enfant = next(v for _, v in self.projet.toutes_vues() if v.id == quoi[7:])
+        parent = next(v for v in self.planche().vues if v.id == enfant.parent)
+        r = rendu.repere_vue(parent)
+        z = f(rendu.rect_detail(parent, enfant), r)
+        a, b = r.monde((z.left(), z.bottom())), r.monde((z.right(), z.top()))
+        if enfant.repere:
+            n = replace(enfant, repere=(*a, *b))
+        else:  # le détail montre cette zone même : il se recentre
+            n = replace(enfant, centre=((a[0] + b[0]) / 2, (a[1] + b[1]) / 2))
+        op.remplacer_vue(self.projet, n)
+
     def _deplacer(self, pl, quoi, dx, dy):
         """Déplace par rapport à l'état `pl` de la planche."""
+        if quoi.startswith("repere:"):
+            self._changer_repere(quoi, lambda z, r: z.translated(dx, dy))
+            return
         for o in pl.vues:
             if o.id == quoi:
                 self.remplacer(quoi, replace(o, pos=(o.pos[0] + dx, o.pos[1] + dy)))
@@ -1030,6 +1070,10 @@ class CanevasPlanche(Edition):
 
     def _agrandir(self, pl, quoi, ancre: QPointF, k, coin: QRectF):
         """Homothétie autour de `ancre` ; `coin` : boîte de départ, en mm."""
+        if quoi.startswith("repere:"):
+            self._changer_repere(quoi, lambda z, r: QRectF(ancre + (z.topLeft() - ancre) * k,
+                                                           ancre + (z.bottomRight() - ancre) * k))
+            return
         for o in pl.vues:
             if o.id == quoi:
                 # le dessin et son cadre grandissent ensemble, et l'échelle affichée suit
@@ -1053,7 +1097,7 @@ class CanevasPlanche(Edition):
 
     def abandonner(self):
         if self.geste_feuille:
-            self.projet.remplacer("planches", self.id, self.geste_feuille[2])
+            self.projet.planches = self.geste_feuille[2]
             self.geste_feuille = None
         self.points = []
         if self.active:
@@ -1085,6 +1129,8 @@ class CanevasPlanche(Edition):
                 return a.id
         for c, r in self.boites.items():
             if r.adjusted(-t, -t, t, t).contains(q):
+                if c.startswith("repere:") and r.adjusted(t, t, -t, -t).contains(q):
+                    continue  # un repère se prend par son bord, pour laisser voir ce qu'il entoure
                 return c
         v = self.vue_sous(p)
         return v.id if v else None
@@ -1104,18 +1150,24 @@ class CanevasPlanche(Edition):
             self.desactiver()
         self.fermer_editeur()
         self.setFocus()
+        if ev.button() == Qt.RightButton:
+            self.quoi = self._sous(p)
+            self.selection.emit(self.objet())
+            self.update()
+            self.f.menu_planche(ev.globalPosition().toPoint())
+            return
         if self._naviguer(ev) or ev.button() != Qt.LeftButton:
             return
         if self.outil == "selection":
             _, d = self._poignees_feuille()
             nom = saisir_poignee(d, ev.position()) if d else ""
             if nom:
-                self.geste_feuille = (nom, p, self.planche(), QRectF(self._selection_mm()[0]))
+                self.geste_feuille = (nom, p, list(self.projet.planches), QRectF(self._selection_mm()[0]))
                 return
             self.quoi = self._sous(p)
             self.selection.emit(self.objet())
             if self.quoi:
-                self.geste_feuille = ("deplacer", p, self.planche(), None)
+                self.geste_feuille = ("deplacer", p, list(self.projet.planches), None)
         elif self.outil == "zone":
             if self.vue_sous(p):
                 self.points = [p]
@@ -1155,6 +1207,8 @@ class CanevasPlanche(Edition):
                 self.activer_vue(o)
         elif o:
             self._editer_annotation(o)
+        elif quoi and quoi.startswith("repere:"):
+            self.ouvrir_detail.emit(quoi[7:])
         elif quoi and quoi.startswith("titre:"):
             v = next(x for x in pl.vues if x.id == quoi[6:])
             r = self.boites[quoi]
@@ -1216,9 +1270,10 @@ class CanevasPlanche(Edition):
         self.update()
 
     def _glisser_feuille(self, p, droit):
-        nature, a, pl, r = self.geste_feuille
+        nature, a, toutes, r = self.geste_feuille
         dx, dy = p[0] - a[0], p[1] - a[1]
-        self.projet.remplacer("planches", pl.id, pl)  # toujours à partir de l'état de départ
+        self.projet.planches = list(toutes)  # toujours à partir de l'état de départ
+        pl = self.planche()
         if math.hypot(dx, dy) * self.z <= 3:
             return
         if nature == "deplacer":
@@ -1261,12 +1316,12 @@ class CanevasPlanche(Edition):
             self.glisse = None
             self._curseur()
         elif self.geste_feuille:
-            avant, apres = self.geste_feuille[2], self.planche()
+            avant, apres = self.geste_feuille[2], self.projet.planches
             self.geste_feuille = None
-            if apres is not avant:
-                self.projet.remplacer("planches", avant.id, avant)
+            if any(x is not y for x, y in zip(avant, apres)):
+                self.projet.planches = avant
                 self.projet.memoriser()
-                self.projet.remplacer("planches", avant.id, apres)
+                self.projet.planches = apres
                 self.change.emit()
         elif self.outil == "zone" and self.points:
             a, self.points = self.points[0], []

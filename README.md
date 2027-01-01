@@ -47,6 +47,17 @@ Un squelette tracé sur un scan donne une longueur approximative, limitée par l
    réciproque (« A, feuille 2 »). Format et échelle sont automatiques ou imposés, de A4 à A0.
 3. *Fichier > Exporter le PDF*.
 
+## Passer un dessin d'un endroit à l'autre
+
+- **Détail qui montre un autre dessin** : outil *Détail*, tracer la zone sur la vue générale, puis choisir dans la liste
+  *Montrer* : un bloc, le dessin d'un scan, une vue déjà posée, ou une zone à tracer ensuite. Le repère (« A, feuille
+  2 ») se déplace par son bord ; un double-clic dessus ouvre la feuille du détail.
+- **Ctrl+C / Ctrl+V** : des éléments collés sur une planche y créent une vue *liée* au dessin, qui ne montre qu'eux.
+  Une vue se copie aussi d'une planche à l'autre (clic droit : *Envoyer vers la planche*).
+- **Plusieurs échelles sur un même plan** : sélectionner le dessin, *Scan > Donner sa vraie échelle à la sélection*,
+  cliquer les deux bouts de sa barre. Il part dans son propre espace ; les planches gardent leur aspect et annoncent
+  la bonne échelle.
+
 ## Modifier
 
 Avec l'outil *Sélection*, dans le plan comme sur une planche :
