@@ -6,7 +6,7 @@ import math
 from dataclasses import replace
 
 from . import rendu, reseau
-from .modele import (COUPE, PLAN, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, nouvel_id)
+from .modele import (COUPE, PLAN, Element, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, nouvel_id)
 
 
 # --- scans --------------------------------------------------------------------
@@ -51,6 +51,20 @@ def pixel_vers_monde(scan: Scan, px):
 def monde_vers_pixel(scan: Scan, m):
     z = (complex(*m) - complex(*scan.transfo[2:])) / complex(*scan.transfo[:2])
     return z.real, -z.imag
+
+
+def elements_du_scan(projet: Projet, scan: Scan, traits) -> list:
+    """Traits vectorisés (pixels) -> éléments de dessin posés sur le scan."""
+    types = {"paroi": ("ligne", "paroi"), "trait": ("ligne", "trait"), "aplat": ("aire", "noir"),
+             "ecriture": ("aire", "ecriture")}
+    res = []
+    for t in traits:
+        genre, type_ = types[t.classe]
+        if len(t.points) < (3 if genre == "aire" else 2):
+            continue
+        res.append(Element(nouvel_id(), genre, type_, tuple(pixel_vers_monde(scan, p) for p in t.points),
+                           scan.cadre, scan.releve, ferme=t.ferme, lisse=genre == "ligne", scan=scan.id))
+    return res
 
 
 # --- squelette tracé sur un scan ------------------------------------------------
@@ -119,6 +133,9 @@ def ajouter_cheminement(projet: Projet, points, altitudes=None, nom="", depart="
             lien=Lien(depart, cle(nom, "0")) if depart else None,
             fixe=None if depart else Fixe(cle(nom, "0"), *points[0], zs[0], provisoire=True))
     if scan_id:
+        for i, e in enumerate(projet.elements):  # le dessin tiré du scan suivra ce squelette
+            if e.scan == scan_id and not e.releve:
+                projet.elements[i] = replace(e, releve=nom)
         for i, s in enumerate(projet.scans):
             if s.id == scan_id and not s.releve:
                 projet.scans[i] = replace(s, releve=nom)
@@ -127,7 +144,9 @@ def ajouter_cheminement(projet: Projet, points, altitudes=None, nom="", depart="
 
 # --- planches ------------------------------------------------------------------
 def planche_squelette(projet: Projet, format_=None, echelle=None, cadre=PLAN, azimut=0.0) -> Planche:
-    b = rendu.emprise(projet, cadre, azimut, dessin=False) or (0, 0, 10, 10)
+    # cavité connue seulement par un scan : pas encore de squelette, on montre le dessin
+    fil = bool(projet.reseau.pos)
+    b = rendu.emprise(projet, cadre, azimut, dessin=not fil) or (0, 0, 10, 10)
     marge = .04 * max(b[2] - b[0], b[3] - b[1], 10)
     larg, haut = b[2] - b[0] + 2 * marge, b[3] - b[1] + 2 * marge
     f, paysage, e = rendu.choisir_page(larg, haut, format_, echelle)
@@ -136,7 +155,7 @@ def planche_squelette(projet: Projet, format_=None, echelle=None, cadre=PLAN, az
     z = rendu.zone_dessin(pl)
     v = Vue(nouvel_id(), cadre, ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), e, (z.x(), z.y()),
             (z.width(), z.height() - 8), {PLAN: "Plan", COUPE: "Coupe développée"}.get(cadre, "Coupe projetée"),
-            azimut=azimut, dessin=False, textes=False)
+            azimut=azimut, dessin=not fil, textes=not fil)
     return replace(pl, vues=(v,))
 
 

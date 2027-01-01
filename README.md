@@ -18,11 +18,18 @@ puis *Exécuter quand même*.
 ## Depuis un scan
 
 1. *Fichier > Importer un scan* (image ou PDF).
-2. Le caler : *Scan > Caler par la barre d'échelle*, ou *sur des points connus* (grille de coordonnées),
-   plus précis si la photocopie est penchée.
-3. *Squelette sur scan* : cliquer les stations le long de la galerie, puis saisir les altitudes connues.
+2. Le logiciel propose aussitôt de **transformer l'image en dessin** : parois, détails et écritures deviennent
+   des lignes modifiables. Le cadre de la feuille est retiré ; les encadrés rouges (cartouche, vues annexes) sont
+   ignorés, un clic dedans les garde. Les réglettes reprennent plus ou moins de traits pâles et de taches.
+3. Caler le scan, le dessin suit : *Scan > Caler par la barre d'échelle*, ou *sur des points connus* (grille de
+   coordonnées), plus précis si la photocopie est penchée.
+4. *Squelette sur scan* : cliquer les stations le long de la galerie, puis saisir les altitudes connues.
    Partir d'une station existante prolonge le réseau ; finir sur une station ferme une boucle.
-4. Redessiner les parois par-dessus avec les outils *Ligne*, *Remplissage* et *Symbole*.
+5. Retoucher : un rectangle de sélection (ou Ctrl + clic) prend plusieurs éléments à la fois, pour changer leur
+   type ou les supprimer. Une écriture vectorisée est une forme, pas du texte : pour un texte modifiable, la
+   supprimer et la retaper avec l'outil *Texte*.
+
+Un scan d'au moins 300 dpi donne un bien meilleur résultat qu'une image réduite.
 
 Un squelette tracé sur un scan donne une longueur approximative, limitée par la précision du plan.
 
@@ -41,7 +48,9 @@ Alt : suspendre l'accrochage.
 - Import TopoDroid écrit d'après le code source de TopoDroid ; à valider sur de vrais exports.
 - Pas encore pris en charge : relevés de plongée, points GPS, dessins Therion `.th2`, photos et audio.
 - Une coupe dont on inverse l'extension après dessin n'est pas retournée en miroir.
-- Les symboles s'inspirent des plans de la SQS ; ils sont tous définis dans `speleotopo/symboles.py`.
+- Les symboles s'inspirent des plans de la SQS ; ils sont tous définis dans `speleotopo/symboles.py`. Un symbole
+  TopoDroid inconnu devient « Autre » mais garde son nom, affiché dans la légende.
+- *Affichage > Couleurs TopoDroid* reprend les couleurs du téléphone, à l'écran seulement.
 
 ## Pour développer
 
@@ -57,5 +66,6 @@ python -m pytest
 | `reseau.py` | position des stations, boucles, dessin qui suit |
 | `topodroid.py`, `therion.py` | imports |
 | `rendu.py`, `symboles.py` | tracé écran et PDF |
+| `vectoriser.py` | scan -> lignes |
 | `operations.py` | calage, cheminement, planches |
 | `ui/` | fenêtre, zones graphiques, dialogues |

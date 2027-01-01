@@ -9,6 +9,7 @@ from speleotopo import operations as op
 from speleotopo.modele import COUPE, PLAN, Projet
 from speleotopo.ui import dialogues as dlg
 from speleotopo.ui.fenetre import Fenetre
+from speleotopo.ui.vectorisation import DialogueVectorisation
 
 
 @pytest.fixture
@@ -116,7 +117,9 @@ def test_scan_calage_et_squelette(f, tmp_path, monkeypatch):
     im = QImage(400, 300, QImage.Format_RGB32)
     im.fill(Qt.white)
     im.save(str(tmp_path / "s.png"))
+    monkeypatch.setattr(DialogueVectorisation, "ok", lambda self: False)  # « garder l'image seule »
     f.importer_scan(str(tmp_path / "s.png"))
+    assert not f.projet.elements
     m = f.modele
     f.caler_echelle()  # 50 m par défaut
     s = f.projet.scans[0]
@@ -144,3 +147,49 @@ def test_ajout_et_raccord(f, tmp_path, monkeypatch):
     f.annuler()
     f.annuler()
     f.annuler()
+
+
+def test_scan_vectorise_selection_et_calage(f, tmp_path, monkeypatch):
+    import cv2
+
+    from test_vectoriser import plan
+    cv2.imwrite(str(tmp_path / "p.png"), plan(0)[0])
+
+    def valider(d):
+        d.attendre()
+        d.apercu.grab()
+        d.basculer((1100, 600))  # bascule le renvoi, puis le remet
+        d.basculer((1100, 600))
+        return True
+    monkeypatch.setattr(DialogueVectorisation, "ok", valider)
+    f.importer_scan(str(tmp_path / "p.png"))
+    n = len(f.projet.elements)
+    assert n >= 17 and f.projet.scans[0].opacite == .25
+    m, s = f.modele, f.projet.scans[0]
+    # rectangle autour des écritures, puis suppression
+    f.activer("selection")
+    a, b = (m.pixel(op.pixel_vers_monde(s, q)) for q in ((680, 300), (960, 360)))
+    glisser(m, [a, (a + b) / 2, b])
+    nb = len(f.selection)
+    assert nb >= 6 and {e.type for e in f.selection} == {"ecriture"}
+    m.grab()
+    QTest.keyClick(m, Qt.Key_Delete)
+    assert len(f.projet.elements) == n - nb
+    # changer le type de plusieurs éléments à la fois
+    a, b = (m.pixel(op.pixel_vers_monde(s, q)) for q in ((880, 440), (960, 720)))
+    glisser(m, [a, (a + b) / 2, b])
+    ids = {e.id for e in f.selection}
+    f._modifier_lot("releve", "")
+    assert len(ids) == 3
+    # calage : le dessin prend sa taille réelle avec le scan
+    f.caler_echelle()
+    for px in ((300, 1000), (700, 1000)):
+        clic(m, m.pixel(op.pixel_vers_monde(s, px)))
+    s2 = f.projet.scans[0]
+    xs = [x for e in f.projet.elements if e.type == "paroi" for x, _ in e.points]
+    assert abs((max(xs) - min(xs)) - 1240 * 50 / 400) < 2 and s2.transfo != s.transfo
+    f.nouvelle_planche(PLAN)  # sans squelette : le dessin sert de vue d'ensemble
+    assert f.projet.planches[0].vues[0].dessin
+    f._couleurs_topodroid(True)
+    f.montrer_modele(PLAN)
+    m.grab()

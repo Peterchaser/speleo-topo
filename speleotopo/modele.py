@@ -83,6 +83,8 @@ class Element:
     ferme: bool = False
     inverse: bool = False
     lisse: bool = False
+    origine: str = ""  # nom du symbole dans TopoDroid
+    scan: str = ""  # scan dont l'élément a été tiré : il suit son calage
 
 
 @dataclass(frozen=True)
@@ -303,6 +305,18 @@ class Projet:
         for cadre, avant in (reperes or {}).items():
             self._suivre(cadre, avant, self.reseau.positions(cadre),
                          range(debut, len(self.elements)))
+
+    def recaler_scan(self, id_: str, transfo):
+        """Change le calage d'un scan ; le dessin qui en est tiré suit."""
+        s = next(s for s in self.scans if s.id == id_)
+        A, B = complex(*s.transfo[:2]), complex(*s.transfo[2:])
+        C, D = complex(*transfo[:2]), complex(*transfo[2:])
+        k = C / A
+        self.remplacer("scans", id_, replace(s, transfo=tuple(transfo)))
+        for i, e in enumerate(self.elements):
+            if e.scan == id_:
+                z = [k * (complex(*p) - B) + D for p in e.points]
+                self.elements[i] = replace(e, points=tuple((c.real, c.imag) for c in z))
 
     def raccorder(self, a: str, b: str):
         self.liens.append(Lien(a, b))

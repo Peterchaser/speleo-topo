@@ -19,6 +19,7 @@ from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet
 from ..symboles import AIRES, LIGNES, POINTS, TABLES
 from . import dialogues as dlg
 from .canevas import CanevasModele, CanevasPlanche
+from .vectorisation import DialogueVectorisation
 
 FILTRE = "Projet SpéléoTopo (*.speleo)"
 NOMS_CADRES = {PLAN: "Plan", COUPE: "Coupe développée"}
@@ -144,6 +145,8 @@ class Fenetre(QMainWindow):
         self._action(m, "Modifier les visées…", self.editer_releve)
         self._action(m, "État du réseau", self.etat_reseau)
         m = b.addMenu("&Scan")
+        self._action(m, "Transformer en dessin vectoriel…", self.vectoriser, "V")
+        m.addSeparator()
         self._action(m, "Caler par la barre d'échelle…", self.caler_echelle)
         self._action(m, "Caler sur des points connus…", self.caler_points)
         self._action(m, "Tracer le squelette sur le scan", lambda: self.activer("cheminement"))
@@ -162,6 +165,11 @@ class Fenetre(QMainWindow):
             a = QAction(nom, self, checkable=True, checked=getattr(self.modele.affichage, champ))
             a.toggled.connect(lambda v, c=champ: self._afficher(c, v))
             m.addAction(a)
+        m.addSeparator()
+        a = QAction("Couleurs TopoDroid (écran seulement)", self, checkable=True)
+        a.setStatusTip("Mêmes couleurs que sur le téléphone, sur fond noir. Le PDF garde le style imprimé.")
+        a.toggled.connect(self._couleurs_topodroid)
+        m.addAction(a)
         m = b.addMenu("&?")
         self._action(m, "À propos", lambda: QMessageBox.about(
             self, "SpéléoTopo", f"SpéléoTopo {__version__}\nMise au propre de topographies de grottes."))
@@ -252,6 +260,10 @@ class Fenetre(QMainWindow):
         self.modele.affichage = replace(self.modele.affichage, **{champ: v})
         self.modele.update()
 
+    def _couleurs_topodroid(self, v):
+        self.modele.topodroid = v
+        self.modele.update()
+
     def actualiser(self):
         p = self.projet
         if self.canevas() is self.feuille and not self.feuille.planche():
@@ -279,7 +291,9 @@ class Fenetre(QMainWindow):
         self.coordonnees("")
         if r.pos:
             self.pos_texte.setText(f"Développement {r.developpement:.0f} m, dénivelé {r.denivele:.0f} m")
-        if isinstance(self.selection, (Vue, Element)):
+        if isinstance(self.selection, tuple):
+            self.montrer_proprietes(tuple(self.modele.elements_lot()) or None)
+        elif isinstance(self.selection, (Vue, Element)):
             self.montrer_proprietes(self.canevas().objet() if self.canevas() is self.feuille
                                     else self.modele.element_choisi())
         elif not isinstance(self.selection, (Planche, Scan)):
@@ -344,7 +358,29 @@ class Fenetre(QMainWindow):
             b = QPushButton("Informations du projet…")
             b.clicked.connect(lambda: self.proteger(self.editer_infos))
             f.addRow(b)
+        elif isinstance(objet, tuple):
+            f.addRow(QLabel(f"<b>{len(objet)} éléments</b>"))
+            genres = {e.genre for e in objet}
+            if len(genres) == 1 and (g := genres.pop()) in TABLES:
+                c = QComboBox()
+                c.addItem("(changer pour tous)", "")
+                for k, v in TABLES[g].items():
+                    c.addItem(v[0], k)
+                c.activated.connect(lambda _: self._modifier_lot("type", c.currentData()))
+                f.addRow("Type", c)
+            r = QComboBox()
+            r.addItem("(changer pour tous)", None)
+            r.addItem("(le plus proche)", "")
+            for x in self.projet.releves:
+                r.addItem(x.nom, x.nom)
+            r.activated.connect(lambda _: self._modifier_lot("releve", r.currentData()))
+            f.addRow("Suivre le relevé", r)
+            b = QPushButton("Supprimer ces éléments")
+            b.clicked.connect(lambda: self.modele.supprimer())
+            f.addRow(b)
         elif isinstance(objet, Element):
+            if objet.origine:
+                f.addRow("TopoDroid", QLabel(objet.origine))
             f.addRow(QLabel(f"<b>{ {'ligne': 'Ligne', 'aire': 'Remplissage', 'point': 'Symbole', 'texte': 'Texte', 'fleche': 'Annotation', 'cote': 'Cote'}[objet.genre]}</b>"))
             if objet.genre in TABLES:
                 self._choix(f, "Type", "type", {k: v[0] for k, v in TABLES[objet.genre].items()}, objet)
@@ -384,7 +420,7 @@ class Fenetre(QMainWindow):
             self._saisie(f, "Nom", "nom", objet)
             self._nombre(f, "Opacité", "opacite", objet, .05, 1)
             self._case(f, "Visible", "visible", objet)
-            for t, g in (("Caler par la barre d'échelle…", self.caler_echelle),
+            for t, g in (("Transformer en dessin vectoriel…", self.vectoriser), ("Caler par la barre d'échelle…", self.caler_echelle),
                          ("Caler sur des points connus…", self.caler_points)):
                 b = QPushButton(t)
                 b.clicked.connect(lambda _, g=g: self.proteger(g))
@@ -410,6 +446,14 @@ class Fenetre(QMainWindow):
             self.projet.remplacer("elements", o.id, n)
         self.selection = n
         # différé : reconstruire le panneau pendant le signal détruirait le champ émetteur
+        QTimer.singleShot(0, self.actualiser)
+
+    def _modifier_lot(self, champ, valeur):
+        if valeur is None or (champ == "type" and not valeur):
+            return
+        self.projet.memoriser()
+        ids = self.modele.lot
+        self.projet.elements = [replace(e, **{champ: valeur}) if e.id in ids else e for e in self.projet.elements]
         QTimer.singleShot(0, self.actualiser)
 
     def _saisie(self, f, nom, champ, o):
@@ -456,6 +500,7 @@ class Fenetre(QMainWindow):
         for c in (self.modele, self.feuille):
             c.cache = rendu.Cache()
             c.choisi = None
+        self.modele.lot = set()
         self.modele.points, self.modele.original = [], None
         self.modele.cadre = PLAN
         self.pile.setCurrentWidget(self.modele)
@@ -507,6 +552,7 @@ class Fenetre(QMainWindow):
         if not f():
             self.statusBar().showMessage(vide, 3000)
         self.selection = None
+        self.modele.lot = set()
         self.actualiser()
 
     def annuler(self):
@@ -644,7 +690,34 @@ class Fenetre(QMainWindow):
         self.actualiser()
         self.modele.ajuster()
         self.montrer_proprietes(s)
-        self.statusBar().showMessage("Scan importé. Il faut maintenant le caler (panneau Propriétés ou menu Scan).")
+        self.vectoriser()
+
+    def vectoriser(self):
+        """Le scan devient un dessin modifiable, comme un croquis importé."""
+        s = self.scan_actif()
+        d = DialogueVectorisation(self, QImage.fromData(self.projet.images[s.image]))
+        traits = d.traits() if d.ok() else None
+        d.arreter()
+        if traits is None:
+            self.statusBar().showMessage("Scan importé sans vectorisation (menu Scan pour la lancer plus tard).")
+            return
+        p = self.projet
+        anciens = {e.id for e in p.elements if e.scan == s.id}
+        if anciens and QMessageBox.question(self, "Vectoriser", "Remplacer le dessin déjà tiré de ce scan ? Les "
+                                            "retouches faites sur ce dessin seront perdues.") != QMessageBox.Yes:
+            return
+        p.memoriser()
+        s = next(x for x in p.scans if x.id == s.id)
+        p.elements = [e for e in p.elements if e.id not in anciens] + op.elements_du_scan(p, s, traits)
+        n = replace(s, opacite=min(s.opacite, .25))
+        p.remplacer("scans", s.id, n)
+        self.selection = n
+        self.montrer_modele(s.cadre)
+        self.actualiser()
+        self.modele.ajuster()
+        self.montrer_proprietes(n)
+        self.statusBar().showMessage(f"{len(traits)} éléments tracés. Il faut maintenant caler le scan : le dessin "
+                                     "prendra sa vraie taille.")
 
     def scan_actif(self) -> Scan:
         if isinstance(self.selection, Scan):
@@ -690,8 +763,8 @@ class Fenetre(QMainWindow):
                 return
             t, ecart = op.caler_par_points(px, d.valeurs())
         self.projet.memoriser()
-        n = replace(scan, transfo=t)
-        self.projet.remplacer("scans", scan.id, n)
+        self.projet.recaler_scan(scan.id, t)
+        n = next(s for s in self.projet.scans if s.id == scan.id)
         self.selection = n
         self.actualiser()
         self.montrer_proprietes(n)
@@ -716,7 +789,8 @@ class Fenetre(QMainWindow):
 
     # --- planches ---
     def nouvelle_planche(self, cadre):
-        if not self.projet.reseau.pos:
+        dessin = any(e.cadre == cadre for e in self.projet.elements)
+        if not self.projet.reseau.pos and not dessin:
             raise ValueError("Il faut d'abord un squelette : importer un relevé, ou le tracer sur un scan.")
         d = dlg.DialoguePlanche(self, "Nouvelle vue d'ensemble",
                                 "Squelette fil de fer de toute la cavité. En automatique : A3, à la plus "
@@ -785,6 +859,13 @@ def autotest() -> int:
                                                f.projet.planches[0].vues[0].id))
     f.actualiser()
     f.grab()
+    import numpy as np
+
+    from .. import vectoriser
+    im = np.full((300, 400), 255, np.uint8)
+    im[100:103, 50:350] = im[150:153, 50:350] = 0
+    if len(vectoriser.analyser(im).traits) != 2:
+        return 2
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         f.projet.enregistrer(os.path.join(d, "t.speleo"))
         Projet.ouvrir(os.path.join(d, "t.speleo"))

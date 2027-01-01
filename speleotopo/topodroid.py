@@ -230,7 +230,8 @@ def lire_tdr(donnees: bytes, cadre: str, releve: str):
 
     def creer(g, t, pts, **k):
         if len(pts) >= {"ligne": 2, "aire": 3}.get(g, 1) and all(map(math.isfinite, sum(pts, ()))):
-            elements.append(Element(nouvel_id(), g, (type_connu(g, t) if g != "texte" else t), pts, cadre, releve, **k))
+            elements.append(Element(nouvel_id(), g, type_connu(g, t) if g != "texte" else t, pts, cadre, releve,
+                                    origine=t.removeprefix("u:") if g != "texte" else "", **k))
 
     try:
         while True:

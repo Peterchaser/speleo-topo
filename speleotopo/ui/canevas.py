@@ -95,6 +95,9 @@ class CanevasModele(Canevas):
         self.z = 4.0
         self.type_outil = ""
         self.choisi = None  # id de l'élément sélectionné
+        self.lot = set()  # sélection multiple
+        self.cadre_sel = None
+        self.topodroid = False
         self.points, self.souris = [], None
         self.trait = None  # tracé à main levée en cours
         self.sommet = self.depart = self.original = None
@@ -142,17 +145,42 @@ class CanevasModele(Canevas):
 
     def paintEvent(self, _):
         qp = self._preparer()
-        qp.fillRect(self.rect(), QColor("white"))
+        qp.fillRect(self.rect(), QColor("black" if self.topodroid else "white"))
         qp.translate(self.width() / 2, self.height() / 2)
         qp.scale(self.z, self.z)
         l, h = self.width() / self.z, self.height() / self.z
         v = replace(self.affichage, cadre=self.cadre, echelle=self.echelle)
-        rendu.dessiner_contenu(Peintre(qp, 1 / self.z), self.projet, v, self.rep(),
+        rendu.dessiner_contenu(Peintre(qp, 1 / self.z, self.topodroid), self.projet, v, self.rep(),
                                QRectF(-l / 2, -h / 2, l, h), self.cache)
         qp.resetTransform()
         self._surimpression(qp)
 
+    def elements_lot(self):
+        return [e for e in self.projet.elements if e.id in self.lot and e.cadre == self.cadre]
+
     def _surimpression(self, qp):
+        if self.lot:
+            qp.save()
+            qp.translate(self.width() / 2, self.height() / 2)
+            k = self.z * self.rep().k
+            qp.scale(k, -k)
+            qp.translate(-self.centre[0], -self.centre[1])
+            pen = QPen(QColor("#ff7a00"), 2)
+            pen.setCosmetic(True)
+            qp.setPen(pen)
+            qp.setBrush(Qt.NoBrush)
+            for e in self.elements_lot():
+                if len(e.points) > 1:
+                    qp.drawPath(self.cache.element(e)[0])
+                else:
+                    r = 1.6 * self.echelle / 1000
+                    qp.drawEllipse(QPointF(*e.points[0]), r, r)
+            qp.restore()
+        if self.cadre_sel:
+            pen = QPen(QColor("#ff7a00"), 1, Qt.DashLine)
+            qp.setPen(pen)
+            qp.setBrush(Qt.NoBrush)
+            qp.drawRect(QRectF(self.pixel(self.cadre_sel[0]), self.pixel(self.cadre_sel[1])).normalized())
         e = self.element_choisi()
         if e:
             qp.setPen(QPen(QColor("#ff7a00"), 2))
@@ -192,9 +220,11 @@ class CanevasModele(Canevas):
         self.outil, self.type_outil, self.nb_points = outil, type_, nb_points
         if outil != "selection":
             self.choisi = None
+            self.lot = set()
             self.selection.emit(None)
         self._curseur()
         aide = {
+            "selection": "Cliquer un élément, ou tracer un rectangle pour en prendre plusieurs. Ctrl + clic : ajouter ou retirer. Suppr : effacer.",
             "ligne": "Cliquer point par point, ou dessiner en maintenant le bouton. Entrée ou clic droit : terminer. Échap : quitter.",
             "aire": "Dessiner le contour. Entrée ou clic droit : fermer l'aire.",
             "point": "Cliquer pour poser le symbole ; glisser pour l'orienter.",
@@ -264,6 +294,7 @@ class CanevasModele(Canevas):
         if self.original:  # glissement interrompu : on remet l'élément d'origine
             self.projet.remplacer("elements", self.original.id, self.original)
         self.points, self.trait, self.sommet, self.depart, self.original = [], None, None, None, None
+        self.cadre_sel = None
         self.update()
 
     def _ajouter(self, genre, type_, points, **k):
@@ -288,7 +319,14 @@ class CanevasModele(Canevas):
         self.update()
 
     def supprimer(self):
-        if self.element_choisi():
+        if self.lot:
+            self.projet.memoriser()
+            self.projet.elements = [e for e in self.projet.elements
+                                    if e.id not in self.lot or e.cadre != self.cadre]
+            self.lot = set()
+            self.selection.emit(None)
+            self.change.emit()
+        elif self.element_choisi():
             self.projet.memoriser()
             self.projet.remplacer("elements", self.choisi, None)
             self.choisi = None
@@ -315,7 +353,7 @@ class CanevasModele(Canevas):
         p = self.accrocher(self.monde(ev.position()), ev)
         o = self.outil
         if o == "selection":
-            self._saisir(p)
+            self._saisir(p, bool(ev.modifiers() & Qt.ControlModifier))
         elif o in ("ligne", "aire"):
             self.points.append(p)
             self.trait = list(self.points)
@@ -341,7 +379,21 @@ class CanevasModele(Canevas):
                 self.points_scan.emit(pts)
         self.update()
 
-    def _saisir(self, p):
+    def _choisir_lot(self, ids):
+        self.choisi, self.lot = None, set(ids)
+        if len(self.lot) == 1:
+            self.choisi, self.lot = self.lot.pop(), set()
+            self.selection.emit(self.element_choisi())
+        else:
+            self.selection.emit(tuple(self.elements_lot()) or None)
+
+    def _saisir(self, p, ajouter=False):
+        if ajouter:
+            e = self.trouver(p)
+            if e:
+                self._choisir_lot(self.lot ^ {e.id} if self.lot else {self.choisi, e.id} - {None}
+                                  if self.choisi != e.id else set())
+                return
         e = self.element_choisi()
         if e:
             i = min(range(len(e.points)), key=lambda i: math.dist(e.points[i], p))
@@ -349,10 +401,14 @@ class CanevasModele(Canevas):
                 self.sommet, self.depart, self.original = i, p, e
                 return
         e = self.trouver(p)
-        self.choisi = e.id if e else None
-        self.selection.emit(e)
+        garder = self.lot if ajouter else set()
+        self.choisi, self.lot = (e.id if e else None), garder
+        if not garder:
+            self.selection.emit(e)
         if e:
             self.sommet, self.depart, self.original = None, p, e
+        else:
+            self.cadre_sel = [p, p]
 
     def mouseMoveEvent(self, ev):
         if self.glisse is not None:
@@ -365,6 +421,9 @@ class CanevasModele(Canevas):
         if self.trait is not None and ev.buttons() & Qt.LeftButton:
             if math.dist(self.trait[-1], brut) > self.metres(2):
                 self.trait.append(brut)
+        elif self.cadre_sel and ev.buttons() & Qt.LeftButton:
+            self.cadre_sel[1] = brut
+            self.update()
         elif self.original and ev.buttons() & Qt.LeftButton:
             o, d = self.original, (brut[0] - self.depart[0], brut[1] - self.depart[1])
             if math.hypot(*d) > self.metres(2):
@@ -388,7 +447,14 @@ class CanevasModele(Canevas):
         if ev.button() != Qt.LeftButton:
             return
         p = self.monde(ev.position())
-        if self.trait is not None:
+        if self.cadre_sel:
+            a, self.cadre_sel = self.cadre_sel[0], None
+            if max(abs(a[0] - p[0]), abs(a[1] - p[1])) > self.metres(4):
+                z = QRectF(QPointF(*a), QPointF(*p)).normalized()
+                dedans = {e.id for e in self.projet.elements if e.cadre == self.cadre
+                          and all(z.left() <= x <= z.right() and z.top() <= y <= z.bottom() for x, y in e.points)}
+                self._choisir_lot(self.lot | dedans)
+        elif self.trait is not None:
             debut = len(self.points) - 1
             libre, self.trait = self.trait[debut:], None
             if len(libre) > 3:  # main levée : on simplifie, puis on accroche la fin

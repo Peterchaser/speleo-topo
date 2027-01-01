@@ -269,3 +269,17 @@ def test_pdf(tmp_path, app):
     assert d.load(f) == QPdfDocument.Error.None_ and d.pageCount() == 2
     assert abs(d.pagePointSize(0).width() - 420 / 25.4 * 72) < 1.5
     assert abs(min(d.pagePointSize(1).width(), d.pagePointSize(1).height()) - 210 / 25.4 * 72) < 1.5
+
+
+def test_nom_topodroid_conserve(tmp_path):
+    from speleotopo.symboles import AIRES, LIGNES, POINTS, TABLES, _ALIAS
+    p = Projet()
+    importe(p, tmp_path)
+    e = next(e for e in p.elements if e.type == "autre")
+    assert e.origine == "bidule"
+    for g, noms in _ALIAS.items():  # aucune traduction vers un symbole inexistant
+        assert set(noms.values()) <= set(TABLES[g])
+    for x in LIGNES.values():
+        assert not x[4].startswith("s:") or x[4][2:] in POINTS
+    for c, (_, _, motif) in AIRES.items():
+        assert motif in POINTS or motif in ("hachures", "croise", "plein", "noir")

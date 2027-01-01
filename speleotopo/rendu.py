@@ -12,7 +12,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPageLa
 
 from . import __version__
 from .modele import COUPE, PLAN, Element, Planche, Projet, Vue
-from .symboles import AIRES, BLEU, LIGNES, NOIR, POINTS, ROUGE
+from .symboles import AIRES, BLEU, COULEURS_TD, INVERSES, LIGNES, NOIR, POINTS, ROUGE, SANS_LEGENDE, TABLES
 
 FORMATS = {"A4": (210, 297), "A3": (297, 420), "A2": (420, 594), "A1": (594, 841), "A0": (841, 1189)}
 ECHELLES = (50, 100, 200, 250, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000, 15000,
@@ -95,8 +95,11 @@ def chemin(points, ferme=False, lisse=False) -> QPainterPath:
             p0 = points[i - 1] if i or ferme else points[0]
             p1, p2 = points[i], points[(i + 1) % n]
             p3 = points[(i + 2) % n] if ferme or i + 2 < n else p2
-            p.cubicTo(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6,
-                      p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, *p2)
+            d = math.dist(p1, p2)
+            a, b = math.dist(p0, p1) + d, math.dist(p2, p3) + d
+            a, b = (d / (3 * a) if a else 0), (d / (3 * b) if b else 0)
+            p.cubicTo(p1[0] + (p2[0] - p0[0]) * a, p1[1] + (p2[1] - p0[1]) * a,
+                      p2[0] - (p3[0] - p1[0]) * b, p2[1] - (p3[1] - p1[1]) * b, *p2)
     else:
         p.addPolygon(QPolygonF([QPointF(*a) for a in points]))
     if ferme:
@@ -122,12 +125,21 @@ class Repere:
 class Peintre:
     """Enveloppe QPainter : épaisseurs et textes en mm, minimum lisible à l'écran."""
 
-    def __init__(self, qp: QPainter, mini=0.0):
-        self.qp, self.mini = qp, mini
+    def __init__(self, qp: QPainter, mini=0.0, topodroid=False):
+        self.qp, self.mini, self.topodroid = qp, mini, topodroid
+        self.force = None
+        self.finesse = 1.0  # traits amincis aux petites échelles
+
+    def couleur(self, c):
+        if not self.topodroid:
+            return QColor(c)
+        if c in ("white", "#e8f1f9", "#c9c9c9"):
+            return QColor(INVERSES[c])
+        return QColor(self.force or INVERSES.get(c, c))
 
     def stylo(self, couleur=NOIR, ep=0.2, style="plein"):
-        ep = max(ep, self.mini)
-        pen = QPen(QColor(couleur), ep, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        ep = max(ep * self.finesse, self.mini)
+        pen = QPen(self.couleur(couleur), ep, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         if style != "plein":
             pen.setCapStyle(Qt.FlatCap)
             m = (1.6, 0.9) if style == "tirets" else (0.35, 0.6)
@@ -136,7 +148,7 @@ class Peintre:
 
     def tracer(self, path, couleur=NOIR, ep=0.2, style="plein", fond=None):
         self.qp.setPen(self.stylo(couleur, ep, style) if ep else Qt.NoPen)
-        self.qp.setBrush(QBrush(QColor(fond)) if fond else Qt.NoBrush)
+        self.qp.setBrush(QBrush(self.couleur(fond)) if fond else Qt.NoBrush)
         self.qp.drawPath(path)
 
     def rect(self, r, couleur=NOIR, ep=0.2, fond=None, style="plein"):
@@ -160,8 +172,8 @@ class Peintre:
             w = fm.horizontalAdvance(l)
             p.addText(QPointF({"g": 0, "c": -w / 2, "d": -w}[ancre], i * 135), f, l)
         if halo:
-            self.qp.strokePath(p, QPen(QColor("white"), 30, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        self.qp.fillPath(p, QColor(couleur))
+            self.qp.strokePath(p, QPen(self.couleur("white"), 30, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        self.qp.fillPath(p, self.couleur(couleur))
         self.qp.restore()
         return larg
 
@@ -213,6 +225,14 @@ def _ligne(pt: Peintre, e: Element, path, mm):
     if not ornement:
         return
     sens = -1 if e.inverse else 1
+    if ornement.startswith("s:"):  # symbole répété le long de la paroi
+        for x, y, a in _points_sur(mm, 4.5, e.ferme):
+            pt.symbole(x, y, ornement[2:], math.degrees(a), .5)
+        return
+    if ornement == "bout":
+        a, b = (mm[1], mm[0]) if e.inverse else (mm[-2], mm[-1])
+        pt.fleche(a, b, couleur, ep)
+        return
     p = QPainterPath()
     if ornement == "fleche":
         for x, y, a in _points_sur(mm, 14, e.ferme):
@@ -247,6 +267,9 @@ def _aire(pt: Peintre, e: Element, path, clip: QRectF):
     b = path.boundingRect()
     vis = b.intersected(clip)
     if vis.isEmpty():
+        return
+    if motif == "noir":
+        pt.tracer(path, couleur, 0, fond=couleur)
         return
     if motif == "plein":
         pt.tracer(path, NOIR, .2, fond="#c9c9c9")
@@ -286,7 +309,7 @@ def _aire(pt: Peintre, e: Element, path, clip: QRectF):
             x = b.left() + (i + .5 + .25 * rnd.uniform(-1, 1)) * pas
             y = b.top() + (j + .5 + .25 * rnd.uniform(-1, 1)) * pas
             if path.contains(QPointF(x, y)):
-                fixe = motif in ("argile", "coulee", "neige")
+                fixe = motif in ("argile", "coulee", "neige", "glace")
                 pt.symbole(x, y, motif, 0 if fixe else rnd.uniform(0, 360), rnd.uniform(.65, 1.15))
 
 
@@ -391,10 +414,13 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
                 if boite.adjusted(-1e-3, -1e-3, 1e-3, 1e-3).intersects(visible):
                     elements.append((e, path))
     if v.dessin:
+        # au 1:5000 une galerie fait moins d'un millimètre : des parois épaisses la boucheraient
+        pt.finesse = max(.3, min(1.0, math.sqrt(1000 / v.echelle)))
         ordre = {"aire": 0, "ligne": 1, "point": 2}
         for e, path in sorted((x for x in elements if x[0].genre in ordre), key=lambda x: ordre[x[0].genre]):
-            if e.genre in ("point", "aire") and not fin:
+            if e.genre in ("point", "aire") and not fin and e.type not in ("noir", "ecriture"):
                 continue
+            pt.force = COULEURS_TD.get((e.genre, e.type))
             if e.genre == "point":
                 x, y = rep.mm(e.points[0])
                 pt.symbole(x, y, e.type, e.angle, e.taille)
@@ -405,6 +431,7 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
             else:
                 _ligne(pt, e, vers_mm.map(path), [rep.mm(p) for p in e.points])
 
+    pt.force, pt.finesse = None, 1.0
     res = projet.reseau
     pos = res.projection(v.azimut) if v.cadre == "projection" else res.positions(v.cadre)
     if v.squelette and pos:
@@ -566,9 +593,11 @@ def _legende(pt, projet, pl):
             for e in projet.elements:
                 if e.cadre == v.cadre and e.genre in utilises and any(
                         a[0] <= x <= b[0] and a[1] <= y <= b[1] for x, y in e.points):
-                    utilises[e.genre].add(e.type)
-    from .symboles import TABLES
-    entrees = [(g, t) for g in utilises for t in TABLES[g] if t in utilises[g]]
+                    if (e.genre, e.type) not in SANS_LEGENDE:
+                        # un symbole personnel de TopoDroid garde son nom
+                        utilises[e.genre].add((e.type, e.origine if e.type == "autre" else ""))
+    entrees = [(g, t, nom) for g in utilises for t in TABLES[g] for nom in sorted(
+        n for u, n in utilises[g] if u == t)]
     if not entrees:
         return
     L, H = taille_feuille(pl)
@@ -579,7 +608,7 @@ def _legende(pt, projet, pl):
     pt.texte(x0, y0, "LÉGENDE", 2.6, gras=True)
     lignes, col = 7, 46
     places = lignes * max(1, int(largeur // col))
-    for n, (g, t) in enumerate(entrees[:places]):
+    for n, (g, t, nom) in enumerate(entrees[:places]):
         x, y = x0 + n // lignes * col, y0 + 5 + n % lignes * 4.8
         if g == "point":
             pt.symbole(x + 4, y - .8, t, taille=.95)
@@ -591,7 +620,7 @@ def _legende(pt, projet, pl):
             else:
                 l = Element("legende", g, t, ((x, y - .8), (x + 8, y - .8)))
                 _ligne(pt, l, chemin(l.points), l.points)
-        pt.texte(x + 10, y, TABLES[g][t][0], 1.9)
+        _ajuste(pt, x + 10, y, f"{nom} (TopoDroid)" if nom else TABLES[g][t][0], 1.9, col - 11)
     if len(entrees) > places:
         pt.texte(x0 + 22, y0, f"({len(entrees) - places} symboles non affichés, faute de place)", 1.8)
 
@@ -654,8 +683,8 @@ def _cartouche(pt, projet, pl, L, H):
     _ajuste(pt, x + 3, y + 37, i.notes, 2, c1 - 6)
     ech = {v.echelle for v in pl.vues}
     num = next((n + 1 for n, q in enumerate(projet.planches) if q.id == pl.id), 1)
-    cases = [(c1, c2, 0, "Développement", f"{nombre(round(res.developpement))} m"),
-             (c2, l, 0, "Dénivelé", f"{nombre(round(res.denivele))} m"),
+    cases = [(c1, c2, 0, "Développement", f"{nombre(round(res.developpement))} m" if res.pos else "non mesuré"),
+             (c2, l, 0, "Dénivelé", f"{nombre(round(res.denivele))} m" if res.pos else "non mesuré"),
              (c1, c2, 10.5, "Dessin", i.dessin), (c2, l, 10.5, "Date", i.dates),
              (c1, c2, 21, "Échelle", f"1:{nombre(ech.pop())}" if len(ech) == 1 else "voir les vues"),
              (c2, l, 21, "Format", pl.format),
