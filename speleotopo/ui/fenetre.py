@@ -6,14 +6,14 @@ import sys
 import traceback
 from dataclasses import replace
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QImage, QKeySequence, QPainter, QPixmap
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog, QFormLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QStackedWidget, QTabWidget, QToolBar, QTreeWidget,
+                               QMessageBox, QProgressDialog, QPushButton, QStackedWidget, QTabWidget, QToolBar, QTreeWidget,
                                QTreeWidgetItem, QWidget)
 
-from .. import __version__, rendu, therion, topodroid
+from .. import __version__, maj, rendu, therion, topodroid
 from .. import operations as op
 from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, nouvel_id
 from ..symboles import AIRES, LIGNES, POINTS, TABLES
@@ -171,6 +171,7 @@ class Fenetre(QMainWindow):
         a.toggled.connect(self._couleurs_topodroid)
         m.addAction(a)
         m = b.addMenu("&?")
+        self._action(m, "Rechercher une mise à jour…", lambda: self.chercher_maj(True))
         self._action(m, "À propos", lambda: QMessageBox.about(
             self, "SpéléoTopo", f"SpéléoTopo {__version__}\nMise au propre de topographies de grottes."))
 
@@ -217,6 +218,67 @@ class Fenetre(QMainWindow):
             sys.stderr.write(detail)
         QMessageBox.critical(self, "Erreur inattendue",
                              "Le projet reste ouvert. Détail à transmettre :\n\n" + detail[-1500:])
+
+    # --- mise à jour ---
+    def chercher_maj(self, demande=False):
+        """Au démarrage (demande=False), se tait sauf si une version est prête."""
+        m = self.maj = maj.MiseAJour(self)
+        m.disponible.connect(self.proposer_maj)
+        if demande:
+            m.a_jour.connect(lambda: self.informer("Mise à jour", [f"Tu as la dernière version ({__version__})."]))
+            m.echec.connect(lambda s: QMessageBox.warning(self, "Mise à jour", s))
+        m.verifier()
+
+    def proposer_maj(self, annonce):
+        b = QMessageBox(QMessageBox.Information, "Mise à jour disponible",
+                        f"La version {annonce['version']} de SpéléoTopo est disponible (tu as la {__version__}).",
+                        QMessageBox.NoButton, self)
+        b.setTextFormat(Qt.PlainText)
+        b.setInformativeText(annonce["nouveautes"])
+        oui = b.addButton("Installer maintenant", QMessageBox.AcceptRole)
+        b.addButton("Plus tard", QMessageBox.RejectRole)
+        b.exec()
+        if b.clickedButton() is oui:
+            self.proteger(self.installer_maj, annonce)
+
+    def _maj_a_la_main(self, raison):
+        QMessageBox.warning(self, "Mise à jour", raison + "\n\nLa page de téléchargement va s'ouvrir.")
+        QDesktopServices.openUrl(QUrl(maj.DEPOT))
+
+    def installer_maj(self, annonce):
+        exe = maj.executable()
+        if not exe:
+            self._maj_a_la_main("Ce SpéléoTopo ne tourne pas depuis le fichier .exe.")
+            return
+        d = QProgressDialog("Téléchargement de la mise à jour…", "Annuler", 0, 100, self)
+        d.setWindowTitle("Mise à jour")
+        d.setWindowModality(Qt.WindowModal)
+        d.setMinimumDuration(0)
+        d.setAutoClose(False)
+        d.setAutoReset(False)
+        d.setValue(0)
+        m = self.maj = maj.MiseAJour(self)
+        d.canceled.connect(m.annuler)
+        m.progression.connect(lambda a, b: d.setValue(a * 100 // b))
+
+        def fermer():
+            d.canceled.disconnect()
+            d.close()
+            d.deleteLater()
+        m.echec.connect(lambda s: (fermer(), self._maj_a_la_main(s)))
+        m.pret.connect(lambda f: (fermer(), self.proteger(self._basculer_maj, exe, f)))
+        m.telecharger(annonce, exe + ".nouveau")
+
+    def _basculer_maj(self, exe, fichier):
+        if not self._abandon_permis():  # enregistrer d'abord ; « Annuler » garde la version actuelle
+            os.unlink(fichier)
+            self.statusBar().showMessage("Mise à jour remise à plus tard.")
+            return
+        maj.remplacer(exe, fichier)
+        maj.relancer(exe, [self.projet.chemin] if self.projet.chemin else [])
+        self.projet.modifie = False
+        self.close()
+        QApplication.quit()
 
     def coordonnees(self, s):
         self.pos_texte.setText(s)
@@ -898,7 +960,42 @@ def _autotest_journalise(journal: str):
     os._exit(code)
 
 
+def _essai_maj(adresse: str):
+    """Contrôle en conditions réelles : se met à jour depuis `adresse`, puis
+    relance la nouvelle version, qui écrit relance.log."""
+    import faulthandler
+    exe = maj.executable()
+    with open("maj.log", "w", encoding="utf-8", buffering=1) as f:
+        faulthandler.dump_traceback_later(90, exit=True, file=f)
+        from PySide6.QtNetwork import QSslSocket
+        app = QApplication(sys.argv)
+        f.write(f"https : {QSslSocket.supportsSsl()}\n")
+        m = maj.MiseAJour(adresse=adresse)
+
+        def fin(code, s):
+            f.write(s + "\n")
+            app.exit(code)
+
+        def installer(chemin):
+            try:
+                maj.remplacer(exe, chemin)
+                maj.relancer(exe, ["--autotest", "relance.log"])
+                fin(0, "remplacé")
+            except Exception:
+                fin(1, traceback.format_exc())
+        m.echec.connect(lambda s: fin(1, s))
+        m.a_jour.connect(lambda: fin(1, "aucune version plus récente"))
+        m.disponible.connect(lambda a: m.telecharger(a, exe + ".nouveau"))
+        m.pret.connect(installer)
+        m.verifier()
+        code = app.exec()
+        faulthandler.cancel_dump_traceback_later()
+    sys.exit(code)
+
+
 def main():
+    if "--essai-maj" in sys.argv:
+        _essai_maj(sys.argv[sys.argv.index("--essai-maj") + 1])
     if "--autotest" in sys.argv:
         _autotest_journalise(sys.argv[sys.argv.index("--autotest") + 1])
     app = QApplication(sys.argv)
@@ -906,6 +1003,9 @@ def main():
     f = Fenetre()
     sys.excepthook = lambda *e: f.erreur_inattendue("".join(traceback.format_exception(*e)))
     f.show()
+    if maj.executable():
+        QTimer.singleShot(8000, lambda: maj.nettoyer(maj.executable()))
+        QTimer.singleShot(2500, f.chercher_maj)
     if len(sys.argv) > 1 and sys.argv[1].endswith(".speleo"):
         f.proteger(f.ouvrir, sys.argv[1])
     sys.exit(app.exec())

@@ -196,3 +196,20 @@ def test_scan_vectorise_selection_et_calage(f, tmp_path, monkeypatch):
     f._couleurs_topodroid(True)
     f.montrer_modele(PLAN)
     m.grab()
+
+
+def test_mise_a_jour_enregistre_avant_de_remplacer(f, tmp_path, monkeypatch):
+    from speleotopo import maj
+    exe, nouveau = tmp_path / "S.exe", tmp_path / "S.exe.nouveau"
+    exe.write_bytes(b"vieux")
+    nouveau.write_bytes(b"neuf")
+    relances = []
+    monkeypatch.setattr(maj, "relancer", lambda *a: relances.append(a))
+    monkeypatch.setattr(f, "_abandon_permis", lambda: False)  # l'utilisateur renonce
+    f._basculer_maj(str(exe), str(nouveau))
+    assert exe.read_bytes() == b"vieux" and not nouveau.exists() and not relances
+    nouveau.write_bytes(b"neuf")
+    monkeypatch.setattr(f, "_abandon_permis", lambda: True)
+    f.projet.chemin = "grotte.speleo"
+    f._basculer_maj(str(exe), str(nouveau))
+    assert exe.read_bytes() == b"neuf" and relances == [(str(exe), ["grotte.speleo"])]

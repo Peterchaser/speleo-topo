@@ -9,6 +9,10 @@ Dans la page **Releases** du dépôt, télécharger `SpeleoTopo.exe` et double-c
 « Windows a protégé votre ordinateur », car le fichier n'est pas signé : *Informations complémentaires*,
 puis *Exécuter quand même*.
 
+Ensuite, le logiciel cherche les nouvelles versions au démarrage et propose de les installer en un clic (menu
+*? > Rechercher une mise à jour* pour vérifier soi-même). Il lit pour cela un seul fichier sur GitHub et
+n'envoie rien. Cela ne marche que si le dépôt est public.
+
 ## Depuis TopoDroid
 
 1. Dans TopoDroid, exporter le relevé en archive **ZIP** et copier le fichier sur l'ordinateur.
@@ -53,6 +57,9 @@ Alt : suspendre l'accrochage.
 - *Affichage > Couleurs TopoDroid* reprend les couleurs du téléphone, à l'écran seulement.
 
 ## Pour développer
+
+Nouvelle version : changer `speleotopo/__init__.py` et décrire la version dans `NOUVEAUTES.md` ; le message de mise
+à jour affiche ce texte.
 
 ```
 pip install -r requirements-dev.txt

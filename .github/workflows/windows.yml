@@ -38,6 +38,25 @@ jobs:
             }
             if ($mode -eq "windows" -and (-not $fini -or $p.ExitCode -ne 0)) { throw "Autotest en échec" }
           }
+      - name: Essai d'une mise à jour complète
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory serveur, installe | Out-Null
+          Copy-Item dist\SpeleoTopo.exe serveur
+          Copy-Item dist\SpeleoTopo.exe installe
+          python outils/version_json.py serveur/SpeleoTopo.exe serveur/version.json 99.0
+          $s = Start-Process python -ArgumentList "-m","http.server","8123","--bind","127.0.0.1","--directory","serveur" -PassThru
+          Start-Sleep 3
+          $p = Start-Process installe\SpeleoTopo.exe -ArgumentList "--essai-maj","http://127.0.0.1:8123/" -WorkingDirectory installe -PassThru
+          $null = $p.Handle
+          $fini = $p.WaitForExit(120000)
+          for ($i = 0; $i -lt 60 -and -not (Select-String -Path installe\relance.log -Pattern "résultat" -Encoding utf8 -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+          Get-Content installe\maj.log, installe\relance.log -Encoding utf8
+          Get-ChildItem installe | Format-Table Name, Length
+          Stop-Process $s
+          if (-not $fini -or $p.ExitCode -ne 0) { throw "La mise à jour a échoué" }
+          if (-not (Select-String -Path installe\relance.log -Pattern "résultat : 0" -Encoding utf8 -Quiet)) { throw "La nouvelle version ne se relance pas" }
+          if (-not (Test-Path installe\SpeleoTopo.exe.ancien) -or (Test-Path installe\SpeleoTopo.exe.nouveau)) { throw "Fichiers inattendus" }
       - uses: actions/upload-artifact@v4
         with:
           name: SpeleoTopo-Windows
@@ -48,6 +67,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          python outils/version_json.py dist/SpeleoTopo.exe dist/version.json
           $existe = gh release list --json tagName --jq '.[].tagName' | Select-String -SimpleMatch "derniere-version"
-          if ($existe) { gh release upload derniere-version dist/SpeleoTopo.exe --clobber }
-          else { gh release create derniere-version dist/SpeleoTopo.exe --title "Dernière version" --notes "Télécharger SpeleoTopo.exe et double-cliquer." }
+          if ($existe) { gh release upload derniere-version dist/SpeleoTopo.exe --clobber; gh release upload derniere-version dist/version.json --clobber }
+          else { gh release create derniere-version dist/SpeleoTopo.exe dist/version.json --title "Dernière version" --notes "Télécharger SpeleoTopo.exe et double-cliquer." }
