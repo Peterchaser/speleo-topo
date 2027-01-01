@@ -1,5 +1,10 @@
 # Nouveautés
 
+## 0.4.1
+- PDF dessiné : lignes, couleurs, épaisseurs et textes repris exactement.
+- Scans : petits traits, galets et flèches de couleur conservés.
+- Les textes reconnus deviennent de vraies boîtes de texte modifiables.
+
 ## 0.4.0
 - PDF dessiné : lignes, couleurs, épaisseurs et textes repris exactement.
 - Scans : petits traits, galets et flèches de couleur conservés.

@@ -138,7 +138,8 @@ def _lettres(m, encre, f, a, o, u, v, haut, larg, trait) -> bool:
     h = h1 - h0
     # accents, points, traits d'union : petits, mais au niveau du mot ; un tiret ou un galet voisin, non
     bas = .5 if "?" in m.texte or "!" in m.texte else .3
-    signe = (t0 > h0 - .6 * h) & (t1 < h1 + bas * h) & (taille < .5 * h) & ((t0 + t1) / 2 < h1 + (bas - .15) * h)
+    # l'accent d'une majuscule est au-dessus de la plus haute lettre, pas de la lettre ordinaire
+    signe = (t0 > float(t0[grand].min()) - .5 * h) & (t1 < h1 + bas * h) & (taille < .5 * h) & ((t0 + t1) / 2 < h1 + (bas - .15) * h)
     signe &= (s1 > s0[grand].min() - .3 * h) & (s0 < s1[grand].max() + .15 * h)
     lettre &= grand | signe
     if total[lettre].sum() < (.9 if len(m.texte) < 2 else .5) * max(dedans.sum(), 1):
