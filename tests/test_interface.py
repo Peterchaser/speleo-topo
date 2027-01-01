@@ -167,14 +167,14 @@ def test_scan_vectorise_selection_et_calage(f, tmp_path, monkeypatch):
     monkeypatch.setattr(DialogueVectorisation, "ok", valider)
     f.importer_scan(str(tmp_path / "p.png"))
     n = len(f.projet.elements)
-    assert n >= 17 and f.projet.scans[0].opacite == .25
+    assert n >= 12 and f.projet.scans[0].opacite == .25
     m, s = f.modele, f.projet.scans[0]
     # rectangle autour des écritures, puis suppression
     f.activer("selection")
     a, b = (m.pixel(op.pixel_vers_monde(s, q)) for q in ((640, 240), (960, 372)))
     glisser(m, [a, (a + b) / 2, b])
-    nb = len(f.selection)
-    assert nb >= 6 and {e.type for e in f.selection} == {"ecriture"}
+    assert f.selection.genre == "texte" and f.selection.texte.replace(" ", "") == "P12CASCADE"
+    nb = 1
     m.grab()
     QTest.keyClick(m, Qt.Key_Delete)
     assert len(f.projet.elements) == n - nb
@@ -213,3 +213,24 @@ def test_mise_a_jour_enregistre_avant_de_remplacer(f, tmp_path, monkeypatch):
     f.projet.chemin = "grotte.speleo"
     f._basculer_maj(str(exe), str(nouveau))
     assert exe.read_bytes() == b"neuf" and relances == [(str(exe), ["grotte.speleo"])]
+
+
+def test_import_pdf_dessine(f, tmp_path, monkeypatch):
+    from test_textes_pdf import faire_pdf
+    chemin = tmp_path / "plan.pdf"
+    faire_pdf(chemin)
+    monkeypatch.setattr(DialogueVectorisation, "ok", lambda d: (d.attendre(), d.apercu.grab(), True)[-1])
+    f.importer_scan(str(chemin))
+    textes = {e.texte: e for e in f.projet.elements if e.genre == "texte"}
+    assert set(textes) == {"P12 Étroiture sévère", "VIA LACTEA"}
+    assert any(e.couleur == "#0b86cf" for e in f.projet.elements) and f.projet.scans[0].source
+    # un clic sur le texte le sélectionne, et son contenu se modifie
+    m, e = f.modele, textes["P12 Étroiture sévère"]
+    f.activer("selection")
+    clic(m, m.pixel((e.points[0][0] + 3 * e.hauteur, e.points[0][1] + e.hauteur / 2)))
+    assert f.selection.id == e.id
+    f._modifier("texte", "P15")
+    assert any(x.texte == "P15" for x in f.projet.elements)
+    f.projet.enregistrer(str(tmp_path / "p.speleo"))
+    q = Projet.ouvrir(str(tmp_path / "p.speleo"))
+    assert q.scans[0].source in q.images and q.elements == f.projet.elements

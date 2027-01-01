@@ -8,7 +8,9 @@ Une station est désignée par la clé « relevé:nom ».
 """
 from __future__ import annotations
 
+import cmath
 import json
+import math
 import os
 import tempfile
 import uuid
@@ -84,6 +86,9 @@ class Element:
     inverse: bool = False
     lisse: bool = False
     origine: str = ""  # nom du symbole dans TopoDroid
+    couleur: str = ""  # vide = celle du type
+    trait: float = 0.0  # épaisseur en mètres sur le terrain ; 0 = celle du type
+    hauteur: float = 0.0  # texte : hauteur des majuscules en mètres ; 0 = taille fixe sur le papier
     scan: str = ""  # scan dont l'élément a été tiré : il suit son calage
 
 
@@ -98,6 +103,8 @@ class Scan:
     releve: str = ""
     opacite: float = 0.5
     visible: bool = True
+    source: str = ""  # PDF d'origine, pour relire ses tracés exacts
+    page: int = 0
 
 
 @dataclass(frozen=True)
@@ -157,6 +164,12 @@ def _depuis(classe, d: dict):
         d["vues"] = tuple(_depuis(Vue, v) for v in d.get("vues", ()))
         d["annotations"] = tuple(_depuis(Element, v) for v in d.get("annotations", ()))
     return classe(**d)
+
+
+def redresser(angle: float) -> float:
+    """Un texte penché de quelques degrés l'est à cause du scan."""
+    a = (angle + 180) % 360 - 180
+    return 0.0 if abs(a) < 4 else a
 
 
 class ErreurFichier(Exception):
@@ -316,7 +329,11 @@ class Projet:
         for i, e in enumerate(self.elements):
             if e.scan == id_:
                 z = [k * (complex(*p) - B) + D for p in e.points]
-                self.elements[i] = replace(e, points=tuple((c.real, c.imag) for c in z))
+                angle = e.angle
+                if e.genre == "texte":
+                    angle = redresser(angle - math.degrees(cmath.phase(k)))
+                self.elements[i] = replace(e, points=tuple((c.real, c.imag) for c in z), angle=angle,
+                                           trait=e.trait * abs(k), hauteur=e.hauteur * abs(k))
 
     def raccorder(self, a: str, b: str):
         self.liens.append(Lien(a, b))
@@ -336,7 +353,7 @@ class Projet:
         d = {"format": "speleotopo", "version": VERSION_FICHIER, "infos": asdict(self.infos)}
         for n in LISTES:
             d[n] = [asdict(o) for o in getattr(self, n)]
-        utiles = {s.image for s in self.scans}
+        utiles = {n for s in self.scans for n in (s.image, s.source) if n}
         # Écriture à côté puis remplacement : une panne ne détruit pas l'ancien fichier.
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(chemin)), suffix=".tmp")
         try:

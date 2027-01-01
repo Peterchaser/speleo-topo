@@ -1,3 +1,15 @@
 PySide6==6.12.1
 numpy>=2.1
-opencv-contrib-python-headless>=5.1,<6
+opencv-contrib-python-headless==5.1.0.95
+pypdfium2==5.16.1
+onnxruntime==1.32.0
+# dépendances de rapidocr, installé à part (requirements-ocr.txt)
+pyclipper
+shapely
+omegaconf
+PyYAML
+Pillow
+tqdm
+colorlog
+requests
+six

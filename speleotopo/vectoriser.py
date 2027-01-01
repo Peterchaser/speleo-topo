@@ -13,14 +13,20 @@ import cv2
 import numpy as np
 
 CIBLE_TRAIT = 4.0  # épaisseur de trait visée, en pixels de travail
-MAX_PIXELS = 60e6
+MAX_PIXELS = 90e6
 
 
 @dataclass
 class Trait:
     points: list  # pixels de l'image d'origine
-    classe: str  # paroi, trait, ecriture, aplat
+    classe: str  # paroi, trait, tirets, ecriture, aplat, masque, texte
     ferme: bool = False
+    couleur: str = ""  # vide = noir
+    largeur: float = 0.0  # épaisseur du trait
+    texte: str = ""  # pour un texte : points = début de la ligne de base
+    angle: float = 0.0  # degrés, sens horaire
+    hauteur: float = 0.0  # d'une majuscule
+    etendue: float = 0.0  # longueur du texte
 
 
 @dataclass
@@ -69,8 +75,8 @@ def binariser(gris, sensibilite=0.5, trait=None):
     return (encre * 255).astype(np.uint8)
 
 
-def analyser(gris, sensibilite=0.5, mini=1.0) -> Analyse:
-    """`gris` : image 8 bits. `mini` : taille des plus petits détails gardés,
+def analyser(gris, sensibilite=0.5, mini=1.0, couleurs=None) -> Analyse:
+    """`gris` : image 8 bits ; `couleurs` : la même en BGR. `mini` : taille des plus petits détails gardés,
     en multiples de l'épaisseur du trait."""
     res = Analyse()
     brut = binariser(gris, sensibilite)
@@ -96,25 +102,126 @@ def analyser(gris, sensibilite=0.5, mini=1.0) -> Analyse:
     _retirer_ombres(travail, e)
     if bord:
         _vider_marge(travail, dehors, e)
+    couches = [(travail, e)]
+    if couleurs is not None:  # chaque encre à part : une flèche bleue posée sur une paroi reste entière
+        chroma = np.ptp(couleurs, axis=2)
+        if f != 1:
+            chroma = cv2.resize(chroma, (travail.shape[1], travail.shape[0]), interpolation=cv2.INTER_LINEAR)
+        teinte = np.where((travail > 0) & (chroma > 70), 255, 0).astype(np.uint8)
+        teinte = _sans_poussiere(teinte, 2 * e * e)
+        if teinte.any():
+            noir = np.where(teinte > 0, 0, travail).astype(np.uint8)
+            noir = _recoudre(noir, teinte, e)
+            couches = [(_sans_poussiere(noir, e * e), e),
+                       (teinte, float(np.clip(epaisseur_trait(teinte), 1.5, e)))]
+    for encre_c, ec in couches:
+        _vectoriser_couche(res, encre_c, ec, f, lignes_cadre, bord, encre_c is not travail)
+    res.encadres = [Encadre(tuple(float(v / f) for v in r), x) for r, x in encadres]
+    _mesurer(res, travail, f, e)
+    if couleurs is not None:
+        for t in res.traits:
+            t.couleur = _teinte(couleurs, t)
+            if t.couleur and t.classe == "paroi":
+                t.classe = "trait"
+    return res
+
+
+def _sans_poussiere(masque, aire):
+    n, et, st, _ = cv2.connectedComponentsWithStats(masque, connectivity=8)
+    garde = st[:, cv2.CC_STAT_AREA] >= aire
+    garde[0] = False
+    return (garde[et] * 255).astype(np.uint8)
+
+
+def _recoudre(noir, teinte, e):
+    """Rebouche les traits noirs coupés par une encre de couleur qui les croise."""
+    d = int(3 * e) | 1
+    pont = cv2.morphologyEx(noir, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d)))
+    n, et = cv2.connectedComponents(pont & teinte, connectivity=8)
+    touche = cv2.dilate(noir, np.ones((3, 3), np.uint8)) > 0
+    _, en = cv2.connectedComponents(noir, connectivity=8)
+    large = cv2.dilate(en.astype(np.float32), np.ones((3, 3), np.uint8))
+    res = noir.copy()
+    for i in range(1, n):
+        m = et == i
+        if (m & touche).any() and len(np.unique(large[m & touche])) > 1:
+            res[m] = 255
+    return res
+
+
+def _vectoriser_couche(res, travail, e, f, lignes_cadre, bord, fleches):
     ecriture = _ecritures(travail, e)
     dessin = travail.copy()
     dessin[ecriture > 0] = 0
     aplats, traits_bin = _aplats(dessin, e)
     points, traits_bin = _petites_formes(traits_bin, e)
     aplats |= points
+    if fleches:
+        pleines = _fleches(dessin, e)
+        aplats |= pleines
+        traits_bin = np.where(pleines > 0, 0, traits_bin).astype(np.uint8)
     chemins, composantes = _tracer(traits_bin, e, lignes_cadre)
+    demi = cv2.distanceTransform(traits_bin, cv2.DIST_L2, 5)
     for pts, ferme, long_, comp in chemins:
-        if bord and _bord_de_feuille(pts, long_, encre.shape):
+        if bord and _bord_de_feuille(pts, long_, travail.shape):
             continue
         paroi = (long_ > 12 * e and composantes[comp] > 45 * e) or long_ > 32 * e
         res.traits.append(Trait([tuple(p) for p in _lisser(pts, e, ferme, f) / f],
-                                "paroi" if paroi else "trait", ferme))
+                                "paroi" if paroi else "trait", ferme, largeur=_largeur(demi, pts, e) / f))
     for masque, classe in ((ecriture, "ecriture"), (aplats, "aplat")):
         for c in _contours(masque):
             res.traits.append(Trait([tuple(p) for p in c / f], classe, True))
-    res.encadres = [Encadre(tuple(float(v / f) for v in r), x) for r, x in encadres]
-    _mesurer(res, travail, f, e)
-    return res
+
+
+def _fleches(encre, e):
+    """Petits signes à pointe pleine : on garde leur forme exacte."""
+    n, et, st, _ = cv2.connectedComponentsWithStats(encre, connectivity=8)
+    d = cv2.distanceTransform(encre, cv2.DIST_L2, 5)
+    gros = np.zeros(n)
+    np.maximum.at(gros, et.ravel(), d.ravel())
+    garde = (np.maximum(st[:, 2], st[:, 3]) < 45 * e) & (np.maximum(st[:, 2], st[:, 3]) > 3.4 * e) & (gros > .85 * e)
+    garde[0] = False
+    return (garde[et] * 255).astype(np.uint8)
+
+
+def _largeur(demi, pts, e):
+    i = np.clip(pts.astype(int), 0, (demi.shape[1] - 1, demi.shape[0] - 1))
+    v = demi[i[:, 1], i[:, 0]]
+    v = v[v > 0]
+    return float(np.clip(2 * np.median(v) - 1.3, .4 * e, 6 * e)) if len(v) else e
+
+
+def _teinte(image, t) -> str:
+    """Couleur franche du trait, vide s'il est noir ou gris."""
+    p = np.array(t.points)
+    if len(p) > 400:
+        p = p[::len(p) // 400]
+    if t.classe in ("aplat", "ecriture"):  # le contour est au bord de l'encre : viser l'intérieur
+        p = np.concatenate([p, p + (p.mean(0) - p) * .3, p + (p.mean(0) - p) * .6])
+    else:
+        p = np.concatenate([p, (p[1:] + p[:-1]) / 2])
+    i = np.clip(p.astype(int), 0, (image.shape[1] - 1, image.shape[0] - 1))
+    v = image[i[:, 1], i[:, 0]].astype(float)
+    v = v[v.min(1) < 200]  # pas le papier
+    if not len(v):
+        return ""
+    chroma = np.ptp(v, axis=1)
+    if np.median(chroma) < 60:
+        return ""
+    b, g, r = np.median(v[chroma >= np.median(chroma)], axis=0)
+    return "#%02x%02x%02x" % (int(r), int(g), int(b))
+
+
+def relier(ext, trous):
+    """Un seul contour pour une forme trouée : chaque trou est rattaché par une
+    coupure d'épaisseur nulle."""
+    ext = np.asarray(ext, float)
+    for trou in trous:
+        trou = np.asarray(trou, float)
+        d = ((ext[:, None] - trou[None]) ** 2).sum(-1)
+        a, b = np.unravel_index(np.argmin(d), d.shape)
+        ext = np.concatenate([ext[:a + 1], np.roll(trou, -b, axis=0), trou[b:b + 1], ext[a:]])
+    return [tuple(p) for p in ext.tolist()]
 
 
 def _contours(masque):
@@ -125,16 +232,12 @@ def _contours(masque):
     for i, c in enumerate(cs):
         if hi[0][i][3] >= 0 or len(c) < 6:
             continue
-        ext = lisse(c)
-        k = hi[0][i][2]
+        trous, k = [], hi[0][i][2]
         while k >= 0:
             if len(cs[k]) >= 6:
-                trou = lisse(cs[k])
-                d = ((ext[:, None] - trou[None]) ** 2).sum(-1)
-                a, b = np.unravel_index(np.argmin(d), d.shape)
-                ext = np.concatenate([ext[:a + 1], np.roll(trou, -b, axis=0), trou[b:b + 1], ext[a:]])
+                trous.append(lisse(cs[k]))
             k = hi[0][k][0]
-        yield ext + .5
+        yield np.array(relier(lisse(c), trous)) + .5
 
 
 def _contour_lisse(p):
@@ -551,7 +654,7 @@ def _ebarber(arcs, e):
     for a in arcs:
         libre = (a[1] == 0) != (a[2] == 0)
         n = a[1] or a[2]
-        if libre and len(a[0]) < 1.1 * e and deg[n] >= 3:
+        if libre and len(a[0]) < .7 * e and deg[n] >= 3:
             deg[n] -= 1
             continue
         res.append(a)
@@ -690,12 +793,101 @@ def _mesurer(res, encre, f, e):
     res.justesse = float((autour[image > 0] <= 1.5).mean())
 
 
+def poser_textes(res: Analyse, mots) -> int:
+    """Remplace le dessin des lettres par de vrais textes. Ne retire que ce qui
+    tient dans les boîtes des lettres : une paroi qui traverse le mot reste."""
+    centres = [np.array(t.points) for t in res.traits]
+    retires, nouveaux = set(), []
+    for m in mots:
+        q = np.asarray(m.coins, float)
+        u = q[1] - q[0]
+        larg, haut = float(np.hypot(*u)), float(np.hypot(*(q[3] - q[0])))
+        if larg < 1 or haut < 1 or m.lettres is None:
+            continue
+        u = u / larg
+        v = np.array([-u[1], u[0]])
+        if any(t.classe == "texte" and _recouvre(t, q[0], u, v, larg, haut) for t in res.traits):
+            continue  # déjà connu exactement par le PDF
+        (h, base), (g, d) = m.niveaux, m.cotes
+        # la lettre ordinaire du mot est haute (majuscule, chiffre, b, d...) ou basse (a, e, n...)
+        lettres = [x for x in m.texte if x.isalnum() or x in "?!"]
+        hautes = sum(x.isupper() or x.isdigit() or x in "bdfhklt?!" for x in lettres)
+        cap = (base - h) * (1 if 2 * hautes >= len(lettres) else .72 / .52)
+        o = q[0] + u * g + v * base
+        couleurs, marge = [], .6 * max(res.epaisseur, 1)
+        for i, p in enumerate(centres):
+            t = res.traits[i]
+            if i in retires or t.classe in ("texte", "masque"):
+                continue
+            a = p[:, None]
+            dans = ((a >= m.lettres[None, :, :2] - marge) & (a <= m.lettres[None, :, 2:] + marge)).all(2).any(1)
+            if dans.mean() > .9:
+                retires.add(i)
+                couleurs.append(t.couleur)
+        if not couleurs:
+            continue  # dessin déjà écarté : cadre, graduations de la marge
+        teinte = max(set(couleurs), key=couleurs.count)
+        nouveaux.append(Trait([tuple(o.tolist())], "texte", texte=m.texte, couleur=teinte,
+                              angle=math.degrees(math.atan2(u[1], u[0])), hauteur=float(cap), etendue=float(d - g)))
+    res.traits = [t for i, t in enumerate(res.traits) if i not in retires] + nouveaux
+    return len(nouveaux)
+
+
+def _recouvre(t, o, u, v, larg, haut):
+    r = math.radians(t.angle)
+    milieu = np.array(t.points[0]) + np.array([math.cos(r), math.sin(r)]) * t.etendue / 2 \
+        + np.array([math.sin(r), -math.cos(r)]) * t.hauteur / 2
+    a, b = (milieu - o) @ u, (milieu - o) @ v
+    return -.1 * larg < a < 1.1 * larg and -.3 * haut < b < 1.3 * haut
+
+
+def depuis_pdf(page, gris) -> Analyse:
+    """Tracés exacts d'un PDF, débarrassés du cadre ; `gris` est le rendu de la
+    page, qui sert à trouver les encadrés. Coordonnées : pixels de `gris`."""
+    k = gris.shape[1] / page.largeur
+    res = Analyse(fidelite=1.0, justesse=1.0)
+    brut = binariser(gris)
+    res.epaisseur = epaisseur_trait(brut) if brut.any() else 1.0
+    e = float(np.clip(res.epaisseur, 2, 12))
+    masque, encadres, dehors, _ = _cadres(_nettoyer(brut, e, 1.0), e)
+    hors = (cv2.dilate(masque, np.ones((5, 5), np.uint8)) > 0) | dehors
+    H, L = gris.shape
+    diag = math.hypot(H, L)
+    for t in page.traits:
+        p = np.array(t.points, float) * k
+        if t.classe != "texte":
+            fin = np.concatenate([a + (b - a) * np.linspace(0, 1, max(2, int(np.hypot(*(b - a)) / 6)))[:, None]
+                                  for a, b in zip(p, np.roll(p, -1, 0) if t.ferme else p[1:])]) if len(p) > 1 else p
+            i = np.clip(fin.astype(int), 0, (L - 1, H - 1))
+            if hors[i[:, 1], i[:, 0]].mean() > .9:
+                continue
+            if t.classe == "trait" and not t.couleur:
+                long_ = np.hypot(*np.diff(p, axis=0).T).sum()
+                if long_ > .035 * diag and long_ > 1.02 * np.hypot(*(p[-1] - p[0])):
+                    t.classe = "paroi"
+        t.points = [tuple(q) for q in p.tolist()]
+        t.largeur, t.hauteur, t.etendue = t.largeur * k, t.hauteur * k, t.etendue * k
+        res.traits.append(t)
+    res.encadres = [Encadre(tuple(float(v) for v in r), x) for r, x in encadres]
+    return res
+
+
+def changer_echelle(res: Analyse, k: float) -> Analyse:
+    for t in res.traits:
+        t.points = [(x * k, y * k) for x, y in t.points]
+        t.largeur, t.hauteur, t.etendue = t.largeur * k, t.hauteur * k, t.etendue * k
+    for e in res.encadres:
+        e.rect = tuple(v * k for v in e.rect)
+    res.epaisseur *= k
+    return res
+
+
 def choisir(res: Analyse, ecritures=True, exclusions=()):
     """Traits à garder, une fois ôtés encadrés exclus et zones effacées."""
     zones = [x.rect for x in res.encadres if x.exclu] + list(exclusions)
     garde = []
     for t in res.traits:
-        if t.classe == "ecriture" and not ecritures:
+        if t.classe in ("ecriture", "texte") and not ecritures:
             continue
         p = np.array(t.points)
         c = p[len(p) // 2]
@@ -706,7 +898,8 @@ def choisir(res: Analyse, ecritures=True, exclusions=()):
 
 
 # --- entre Qt et OpenCV ------------------------------------------------------------
-def gris_depuis_qimage(im):
+def pixels_depuis_qimage(im):
+    """(gris, BGR)"""
     from PySide6.QtGui import QColor, QImage, QPainter
     if im.hasAlphaChannel():
         fond = QImage(im.size(), QImage.Format_RGB32)
@@ -715,6 +908,8 @@ def gris_depuis_qimage(im):
         qp.drawImage(0, 0, im)
         qp.end()
         im = fond
-    g = im.convertToFormat(QImage.Format_Grayscale8)
-    a = np.frombuffer(g.constBits(), np.uint8).reshape(g.height(), g.bytesPerLine())
-    return a[:, :g.width()].copy()
+    c = im.convertToFormat(QImage.Format_BGR888)
+    a = np.frombuffer(c.constBits(), np.uint8).reshape(c.height(), c.bytesPerLine())
+    bgr = a[:, :3 * c.width()].reshape(c.height(), c.width(), 3).copy()
+    # le plus sombre des trois canaux : un trait bleu clair compte autant qu'un trait noir
+    return bgr.min(axis=2), bgr

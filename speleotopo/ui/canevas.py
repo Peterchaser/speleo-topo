@@ -275,9 +275,17 @@ class CanevasModele(Canevas):
                 continue
             path, boite = self.cache.element(e)
             if e.genre in ("point", "texte"):
-                larg = len(e.texte) * 1.9 if e.genre == "texte" else 1.5
+                larg = 1.5
                 m = self.echelle / 1000
                 a = e.points[0]
+                if e.genre == "texte":  # boîte du texte, orientation comprise
+                    h = e.hauteur or 2.4 * e.taille * m
+                    r = math.radians(e.angle)
+                    dx, dy = p[0] - a[0], p[1] - a[1]
+                    s, t = dx * math.cos(r) - dy * math.sin(r), dx * math.sin(r) + dy * math.cos(r)
+                    if -tol <= s <= rendu.largeur_texte(e.texte or "?", h) + tol and -.3 * h - tol <= t <= h + tol:
+                        return e
+                    continue
                 if (a[0] - 1.5 * m - tol <= p[0] <= a[0] + larg * m + tol
                         and abs(p[1] - a[1]) <= 2.5 * m + tol):
                     return e

@@ -74,6 +74,8 @@ def test_precision_des_parois(penche):
         assert d.max() < 8  # paroi complète, sans trou
     for p in parois:  # et rien d'inventé, ni cadre ni encadré
         assert np.median(np.minimum(*(distances(p, m) for m in murs))) < 1
+    largeurs = [t.largeur for t in traits if t.classe == "paroi"]
+    assert all(2.2 < l < 4 for l in largeurs)  # trait de 3 px
     assert len(parois) <= 6 and r.fidelite > .95 and r.justesse > .98
 
 

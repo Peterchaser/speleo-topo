@@ -6,7 +6,7 @@ import math
 from dataclasses import replace
 
 from . import rendu, reseau
-from .modele import (COUPE, PLAN, Element, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, nouvel_id)
+from .modele import (COUPE, PLAN, Element, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, nouvel_id, redresser)
 
 
 # --- scans --------------------------------------------------------------------
@@ -53,17 +53,22 @@ def monde_vers_pixel(scan: Scan, m):
     return z.real, -z.imag
 
 
-def elements_du_scan(projet: Projet, scan: Scan, traits) -> list:
+def elements_du_scan(projet: Projet, scan: Scan, traits, lisse=True) -> list:
     """Traits vectorisés (pixels) -> éléments de dessin posés sur le scan."""
     types = {"paroi": ("ligne", "paroi"), "trait": ("ligne", "trait"), "aplat": ("aire", "noir"),
-             "ecriture": ("aire", "ecriture")}
+             "ecriture": ("aire", "ecriture"), "tirets": ("ligne", "paroi_presumee"), "masque": ("aire", "masque"),
+             "texte": ("texte", "texte")}
+    metre = abs(complex(*scan.transfo[:2]))  # mètres par pixel
+    tourne = math.degrees(cmath.phase(complex(*scan.transfo[:2])))
     res = []
     for t in traits:
         genre, type_ = types[t.classe]
-        if len(t.points) < (3 if genre == "aire" else 2):
+        if len(t.points) < {"aire": 3, "ligne": 2, "texte": 1}[genre]:
             continue
         res.append(Element(nouvel_id(), genre, type_, tuple(pixel_vers_monde(scan, p) for p in t.points),
-                           scan.cadre, scan.releve, ferme=t.ferme, lisse=genre == "ligne", scan=scan.id))
+                           scan.cadre, scan.releve, ferme=t.ferme, lisse=genre == "ligne" and lisse, texte=t.texte,
+                           angle=redresser(t.angle - tourne) if genre == "texte" else 0.0,
+                           couleur=t.couleur, trait=t.largeur * metre, hauteur=t.hauteur * metre, scan=scan.id))
     return res
 
 

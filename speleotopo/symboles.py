@@ -100,13 +100,14 @@ AIRES = {
     "glace": ("Glace", BLEU, "glace"),
     "noir": ("Aplat noir", NOIR, "noir"),
     "ecriture": ("Écriture du scan", NOIR, "noir"),
+    "masque": ("Masque blanc", "white", "noir"),
     "pilier": ("Pilier, roche en place", GRIS, "plein"),
     "autre": ("Autre (non reconnu)", GRIS, "hachures"),
 }
 TABLES = {"point": POINTS, "ligne": LIGNES, "aire": AIRES}
 
 # Éléments sans signification propre, absents de la légende
-SANS_LEGENDE = {("ligne", "trait"), ("aire", "noir"), ("aire", "ecriture"), ("point", "photo")}
+SANS_LEGENDE = {("ligne", "trait"), ("aire", "noir"), ("aire", "ecriture"), ("aire", "masque"), ("point", "photo")}
 
 # Affichage « comme sur le téléphone » : couleurs des fichiers de symboles de TopoDroid, fond noir
 _TD = {

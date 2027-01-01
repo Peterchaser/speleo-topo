@@ -20,8 +20,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
+      - run: pip install --no-deps -r requirements-ocr.txt
       - run: python -m pytest -q
-      - run: pyinstaller --noconfirm --onefile --windowed --name SpeleoTopo --exclude-module PySide6.QtWebEngineCore lancer.py
+      - run: pyinstaller --noconfirm --onefile --windowed --name SpeleoTopo --exclude-module PySide6.QtWebEngineCore --collect-all rapidocr --collect-all pypdfium2_raw --collect-all pypdfium2 lancer.py
       - name: Essai de l'exécutable
         shell: pwsh
         run: |

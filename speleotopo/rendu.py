@@ -219,8 +219,12 @@ def _points_sur(pts, pas, ferme=False):
         reste -= d
 
 
-def _ligne(pt: Peintre, e: Element, path, mm):
+def _ligne(pt: Peintre, e: Element, path, mm, k=0.0):
+    """`k` : mm par mètre, pour les traits dont l'épaisseur vient d'un plan."""
     _, couleur, ep, style, ornement = LIGNES.get(e.type, LIGNES["autre"])
+    couleur = e.couleur or couleur
+    if e.trait and k:
+        ep = min(max(e.trait * k, .09), 2.0) / pt.finesse
     pt.tracer(path, couleur, ep, style)
     if not ornement:
         return
@@ -264,6 +268,7 @@ def _ligne(pt: Peintre, e: Element, path, mm):
 
 def _aire(pt: Peintre, e: Element, path, clip: QRectF):
     _, couleur, motif = AIRES.get(e.type, AIRES["autre"])
+    couleur = e.couleur or couleur
     b = path.boundingRect()
     vis = b.intersected(clip)
     if vis.isEmpty():
@@ -318,9 +323,11 @@ def largeur_texte(s, h, gras=False):
     return max(fm.horizontalAdvance(l) for l in s.split("\n")) * h / 72
 
 
-def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = None):
+def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = None, k=0.0):
     """`bord` : sur une planche, les textes sont ramenés à l'intérieur de la vue."""
-    h = 2.4 * e.taille
+    h = e.hauteur * k if e.hauteur and k else 2.4 * e.taille
+    if h * 2 < pt.mini:
+        return  # illisible à l'écran
 
     def rentrer(x, ancre="g"):
         if bord is None or not bord.contains(QPointF(*mm[0])):
@@ -331,7 +338,7 @@ def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = 
         return g if ancre == "g" else g + w
     if e.genre == "texte":
         x, y = mm[0]
-        pt.texte(rentrer(x) if not e.angle else x, y, e.texte or "?", h, angle=e.angle, halo=True)
+        pt.texte(rentrer(x) if not e.angle else x, y, e.texte or "?", h, e.couleur or NOIR, angle=e.angle, halo=True)
     elif e.genre == "fleche" and len(mm) > 1:  # points : bout de la flèche, puis texte
         bout, pied = mm[0], mm[1]
         pt.fleche(pied, bout)
@@ -417,10 +424,12 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
         # au 1:5000 une galerie fait moins d'un millimètre : des parois épaisses la boucheraient
         pt.finesse = max(.3, min(1.0, math.sqrt(1000 / v.echelle)))
         ordre = {"aire": 0, "ligne": 1, "point": 2}
-        for e, path in sorted((x for x in elements if x[0].genre in ordre), key=lambda x: ordre[x[0].genre]):
-            if e.genre in ("point", "aire") and not fin and e.type not in ("noir", "ecriture"):
+        # un dessin tiré d'un plan garde son ordre : ses masques blancs cachent ce qui est dessous
+        for e, path in sorted((x for x in elements if x[0].genre in ordre),
+                              key=lambda x: -1 if x[0].scan else ordre[x[0].genre]):
+            if e.genre in ("point", "aire") and not fin and e.type not in ("noir", "ecriture", "masque"):
                 continue
-            pt.force = COULEURS_TD.get((e.genre, e.type))
+            pt.force = e.couleur or COULEURS_TD.get((e.genre, e.type))
             if e.genre == "point":
                 x, y = rep.mm(e.points[0])
                 pt.symbole(x, y, e.type, e.angle, e.taille)
@@ -429,7 +438,7 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
             elif e.genre == "aire":
                 _aire(pt, e, vers_mm.map(path), clip)
             else:
-                _ligne(pt, e, vers_mm.map(path), [rep.mm(p) for p in e.points])
+                _ligne(pt, e, vers_mm.map(path), [rep.mm(p) for p in e.points], rep.k)
 
     pt.force, pt.finesse = None, 1.0
     res = projet.reseau
@@ -461,7 +470,7 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
         for e, _ in elements:
             if e.genre in ("texte", "fleche", "cote"):
                 m = math.dist(*e.points[:2]) if e.genre == "cote" and len(e.points) > 1 else None
-                _annotation(pt, e, [rep.mm(p) for p in e.points], m, clip if planche else None)
+                _annotation(pt, e, [rep.mm(p) for p in e.points], m, clip if planche else None, rep.k)
 
 
 def pas_rond(metres):

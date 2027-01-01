@@ -1,6 +1,7 @@
 """Fenêtre de vectorisation : aperçu du résultat sur le scan, et réglages."""
 from __future__ import annotations
 
+import copy
 import threading
 import traceback
 
@@ -10,9 +11,12 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QProgressBar, QPushButton,
                                QSlider, QVBoxLayout, QWidget)
 
+from .. import pdfvec, texte
 from .. import vectoriser as vec
+from ..rendu import Peintre
 
-COULEURS = {"paroi": "#111111", "trait": "#1f6fb5", "aplat": "#8a2be2", "ecriture": "#138a4b"}
+COULEURS = {"paroi": "#111111", "trait": "#666666", "tirets": "#666666", "aplat": "#333333", "masque": "#ffffff",
+            "ecriture": "#e07b00", "texte": "#138a4b"}
 
 
 class Apercu(QWidget):
@@ -47,12 +51,17 @@ class Apercu(QWidget):
             qp.setOpacity(.3)
             qp.drawImage(0, 0, self.image)
             qp.setOpacity(1)
-        for classe, (chemin, plein) in self.d.chemins.items():
-            pen = QPen(QColor(COULEURS[classe]), 2 if classe == "paroi" else 1.2)
+        for (classe, teinte), (chemin, plein) in self.d.chemins.items():
+            couleur = QColor(teinte or COULEURS[classe])
+            pen = QPen(couleur, 2 if classe == "paroi" else 1.2)
             pen.setCosmetic(True)
             qp.setPen(Qt.NoPen if plein else pen)
-            qp.setBrush(QColor(COULEURS[classe]) if plein else Qt.NoBrush)
+            qp.setBrush(couleur if plein else Qt.NoBrush)
             qp.drawPath(chemin)
+        pt = Peintre(qp)
+        for t in self.d.retenus:
+            if t.classe == "texte" and t.hauteur * self.z > 2:
+                pt.texte(*t.points[0], t.texte, t.hauteur, COULEURS["texte"], angle=t.angle)
         for e in self.d.encadres():
             pen = QPen(QColor("#d11" if e.exclu else "#e8a200"), 2)
             pen.setCosmetic(True)
@@ -102,11 +111,13 @@ class Apercu(QWidget):
 
 
 class DialogueVectorisation(QDialog):
-    def __init__(self, parent, image):
+    def __init__(self, parent, image, pdf=b"", page=0):
         super().__init__(parent)
         self.setWindowTitle("Transformer le scan en dessin")
         self.setWindowFlag(Qt.WindowMaximizeButtonHint)
-        self.gris = vec.gris_depuis_qimage(image)
+        self.image, self.pdf, self.page = image, pdf, page
+        self.fin = self.dessin_pdf = self.mots = None  # préparés par le calcul
+        self.avancement, self.stop, self.exact = ("Préparation…", 0, 0), False, False
         self.analyse, self.gommes, self.chemins, self.retenus = vec.Analyse(), [], {}, []
         self.erreur, self.travail, self.a_refaire = "", None, False
         h = QHBoxLayout(self)
@@ -117,15 +128,20 @@ class DialogueVectorisation(QDialog):
         v = QVBoxLayout()
         h.addLayout(v)
         aide = QLabel(
-            "<b>Noir</b> : parois. <b>Bleu</b> : détails. <b>Vert</b> : écritures. <b>Violet</b> : points et surfaces "
-            "pleines.<br><br>Le cadre de la feuille est retiré. Un encadré <b>rouge</b> est ignoré ; <b>cliquer "
+            "<b>Noir</b> : parois. <b>Gris</b> : détails. <b>Vert</b> : textes reconnus. <b>Orange</b> : écritures non "
+            "reconnues, gardées en dessin.<br><br>Le cadre de la feuille est retiré. Un encadré <b>rouge</b> est ignoré ; <b>cliquer "
             "dedans</b> pour le garder, et inversement.<br><br>Molette : zoom. Glisser : déplacer.")
         aide.setWordWrap(True)
         aide.setFixedWidth(270)
         v.addWidget(aide)
         self.sens = self._reglette(v, "Sensibilité aux traits pâles", 10, 90, 50)
         self.mini = self._reglette(v, "Ignorer les petites taches", 10, 60, 10)
-        self.ecr = QCheckBox("Garder les écritures")
+        self.pdf_exact = QCheckBox("Reprendre les tracés exacts du PDF")
+        self.pdf_exact.setChecked(True)
+        self.pdf_exact.setVisible(False)
+        self.pdf_exact.toggled.connect(lambda _: self.attente.start())
+        v.addWidget(self.pdf_exact)
+        self.ecr = QCheckBox("Garder les textes")
         self.ecr.setChecked(True)
         self.ecr.toggled.connect(self.filtrer)
         self.voir_scan.toggled.connect(self.apercu.update)
@@ -146,6 +162,7 @@ class DialogueVectorisation(QDialog):
         self.boutons.button(QDialogButtonBox.Cancel).setText("Garder l'image seule")
         self.boutons.accepted.connect(self.accept)
         self.boutons.rejected.connect(self.reject)
+        self.finished.connect(lambda _: setattr(self, "stop", True))
         v.addWidget(self.boutons)
         self.attente = QTimer(self, interval=500, singleShot=True)
         self.attente.timeout.connect(self.lancer)
@@ -170,22 +187,55 @@ class DialogueVectorisation(QDialog):
             return
         self.a_refaire = False
         self.boutons.button(QDialogButtonBox.Ok).setEnabled(False)
+        self.barre.setRange(0, 0)
         self.barre.show()
-        self.bilan.setText("Analyse du scan…")
-        args = (self.gris, self.sens.value() / 100, self.mini.value() / 10)
+        args = (self.sens.value() / 100, self.mini.value() / 10, self.pdf_exact.isChecked())
         self.sortie = None
 
         def faire():
             try:
-                self.sortie = vec.analyser(*args)
+                self.sortie = self._calculer(*args)
             except Exception:
                 self.sortie = traceback.format_exc()
         self.travail = threading.Thread(target=faire, daemon=True)
         self.travail.start()
         self.guet.start()
 
+    def _calculer(self, sens, mini, exact):
+        """Hors du fil de l'interface : ne touche à aucun composant graphique."""
+        if self.fin is None:
+            if self.pdf:
+                page = pdfvec.lire(self.pdf, self.page)
+                if page.dessinee:
+                    self.dessin_pdf = page
+                bgr = pdfvec.rendre(self.pdf, self.page, 400, 60e6)
+                self.fin = bgr.min(axis=2), bgr
+            else:
+                self.fin = vec.pixels_depuis_qimage(self.image)
+        gris, bgr = self.fin
+        self.avancement = ("Recherche des traits…", 0, 0)
+        self.exact = bool(self.dessin_pdf and exact)
+        if self.exact:
+            a = vec.depuis_pdf(copy.deepcopy(self.dessin_pdf), gris)
+        else:
+            a = vec.analyser(gris, sens, mini, bgr)
+        if self.mots is None:
+            def avancer(i, n):
+                self.avancement = ("Lecture des textes, zone par zone…", i, n)
+                return not self.stop
+            mots = texte.lire(bgr, a.epaisseur, avancer)
+            if self.stop:
+                return a
+            self.mots = mots
+        vec.poser_textes(a, self.mots)
+        return vec.changer_echelle(a, self.image.width() / gris.shape[1])
+
     def _surveiller(self):
         if self.travail.is_alive():
+            nom, i, n = self.avancement
+            self.bilan.setText(nom)
+            self.barre.setRange(0, n)
+            self.barre.setValue(i)
             return
         self.guet.stop()
         if self.a_refaire:
@@ -205,6 +255,9 @@ class DialogueVectorisation(QDialog):
                 if all(abs(x - y) < 8 for x, y in zip(e.rect, a.rect)):
                     e.exclu = a.exclu
         self.analyse = self.sortie
+        self.pdf_exact.setVisible(self.dessin_pdf is not None)
+        for s in (self.sens, self.mini):
+            s.setEnabled(not self.exact)
         self.filtrer()
 
     def attendre(self):
@@ -237,14 +290,18 @@ class DialogueVectorisation(QDialog):
         self.retenus = vec.choisir(self.analyse, self.ecr.isChecked(), self.gommes)
         self.chemins = {}
         for t in self.retenus:
+            if t.classe in ("texte", "masque"):
+                continue
             plein = t.classe in ("aplat", "ecriture")
-            c = self.chemins.setdefault(t.classe, (QPainterPath(), plein))[0]
+            c = self.chemins.setdefault((t.classe, t.couleur), (QPainterPath(), plein))[0]
             c.addPolygon(QPolygonF([QPointF(*p) for p in np.asarray(t.points).tolist()]))
             if t.ferme:
                 c.closeSubpath()
         if self.analyse.traits:
-            self.bilan.setText(f"{len(self.retenus)} éléments.\n{100 * self.analyse.fidelite:.0f} % de l'encre "
-                               "est reprise par le dessin.")
+            n = sum(t.classe == "texte" for t in self.retenus)
+            self.bilan.setText(f"{len(self.retenus)} éléments, dont {n} textes.\n"
+                               + ("Tracés exacts du PDF." if self.exact else
+                                  f"{100 * self.analyse.fidelite:.0f} % de l'encre est reprise par le dessin."))
         elif self.sortie is not None:
             self.bilan.setText("Aucun trait trouvé : augmenter la sensibilité.")
         self.boutons.button(QDialogButtonBox.Ok).setEnabled(bool(self.retenus))

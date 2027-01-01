@@ -30,8 +30,11 @@ n'envoie rien. Cela ne marche que si le dépôt est public.
 4. *Squelette sur scan* : cliquer les stations le long de la galerie, puis saisir les altitudes connues.
    Partir d'une station existante prolonge le réseau ; finir sur une station ferme une boucle.
 5. Retoucher : un rectangle de sélection (ou Ctrl + clic) prend plusieurs éléments à la fois, pour changer leur
-   type ou les supprimer. Une écriture vectorisée est une forme, pas du texte : pour un texte modifiable, la
-   supprimer et la retaper avec l'outil *Texte*.
+   type, leur couleur ou les supprimer.
+
+Un **PDF dessiné** (Illustrator, AutoCAD...) est relu exactement : lignes, couleurs, épaisseurs et textes. Pour une
+image ou un PDF scanné, les lignes sont détectées et les textes lus zone par zone, sans connexion Internet. Un texte
+reconnu devient une vraie boîte de texte ; une écriture que le logiciel n'arrive pas à lire reste en dessin.
 
 Un scan d'au moins 300 dpi donne un bien meilleur résultat qu'une image réduite.
 
@@ -63,6 +66,7 @@ Nouvelle version : changer `speleotopo/__init__.py` et décrire la version dans 
 
 ```
 pip install -r requirements-dev.txt
+pip install --no-deps -r requirements-ocr.txt
 python -m speleotopo
 python -m pytest
 ```
@@ -73,6 +77,7 @@ python -m pytest
 | `reseau.py` | position des stations, boucles, dessin qui suit |
 | `topodroid.py`, `therion.py` | imports |
 | `rendu.py`, `symboles.py` | tracé écran et PDF |
-| `vectoriser.py` | scan -> lignes |
+| `vectoriser.py`, `texte.py` | scan -> lignes et textes |
+| `pdfvec.py` | tracés et textes exacts d'un PDF |
 | `operations.py` | calage, cheminement, planches |
 | `ui/` | fenêtre, zones graphiques, dialogues |

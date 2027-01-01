@@ -8,12 +8,12 @@ from dataclasses import replace
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDockWidget, QFileDialog, QFormLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
                                QMessageBox, QProgressDialog, QPushButton, QStackedWidget, QTabWidget, QToolBar, QTreeWidget,
                                QTreeWidgetItem, QWidget)
 
-from .. import __version__, maj, rendu, therion, topodroid
+from .. import __version__, maj, pdfvec, rendu, therion, topodroid
 from .. import operations as op
 from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, nouvel_id
 from ..symboles import AIRES, LIGNES, POINTS, TABLES
@@ -437,6 +437,11 @@ class Fenetre(QMainWindow):
                 r.addItem(x.nom, x.nom)
             r.activated.connect(lambda _: self._modifier_lot("releve", r.currentData()))
             f.addRow("Suivre le relevé", r)
+            self._boutons_couleur(f, lambda c: self._modifier_lot("couleur", c))
+            if all(e.hauteur for e in objet):
+                h = dlg.nombre_champ(objet[0].hauteur, .01, 1000, 2, " m")
+                h.editingFinished.connect(lambda: self._modifier_lot("hauteur", h.value()))
+                f.addRow("Hauteur des lettres", h)
             b = QPushButton("Supprimer ces éléments")
             b.clicked.connect(lambda: self.modele.supprimer())
             f.addRow(b)
@@ -448,7 +453,10 @@ class Fenetre(QMainWindow):
                 self._choix(f, "Type", "type", {k: v[0] for k, v in TABLES[objet.genre].items()}, objet)
             if objet.genre in ("point", "texte", "fleche", "cote"):
                 self._saisie(f, "Texte", "texte", objet)
-                self._nombre(f, "Taille", "taille", objet, .2, 10)
+                if objet.hauteur:
+                    self._nombre(f, "Hauteur des lettres", "hauteur", objet, .01, 1000, " m")
+                else:
+                    self._nombre(f, "Taille", "taille", objet, .2, 10)
             if objet.genre in ("point", "texte"):
                 self._nombre(f, "Orientation", "angle", objet, -360, 360, "°")
             if objet.genre == "ligne":
@@ -456,6 +464,8 @@ class Fenetre(QMainWindow):
                 self._case(f, "Ligne fermée", "ferme", objet)
             if objet.genre in ("ligne", "aire"):
                 self._case(f, "Courbe lissée", "lisse", objet)
+            if objet.genre in ("ligne", "aire", "texte"):
+                self._boutons_couleur(f, lambda c: self._modifier("couleur", c))
             if objet.cadre != "feuille":
                 self._choix(f, "Suit le relevé", "releve",
                             {"": "(le plus proche)"} | {r.nom: r.nom for r in self.projet.releves}, objet)
@@ -509,6 +519,16 @@ class Fenetre(QMainWindow):
         self.selection = n
         # différé : reconstruire le panneau pendant le signal détruirait le champ émetteur
         QTimer.singleShot(0, self.actualiser)
+
+    def _boutons_couleur(self, f, appliquer):
+        def choisir():
+            c = QColorDialog.getColor(Qt.black, self, "Couleur")
+            if c.isValid():
+                appliquer(c.name())
+        b, d = QPushButton("Changer la couleur…"), QPushButton("Couleur normale")
+        b.clicked.connect(lambda: self.proteger(choisir))
+        d.clicked.connect(lambda: appliquer(""))
+        f.addRow(b, d)
 
     def _modifier_lot(self, champ, valeur):
         if valeur is None or (champ == "type" and not valeur):
@@ -707,26 +727,18 @@ class Fenetre(QMainWindow):
         if not chemin:
             return
         im, ext = QImage(), os.path.splitext(chemin)[1].lower()
+        pdf, page = b"", 0
         if ext == ".pdf":
-            from PySide6.QtPdf import QPdfDocument
-            doc = QPdfDocument()
-            if doc.load(chemin) != QPdfDocument.Error.None_:
-                raise ValueError("PDF illisible ou protégé.")
-            page = 0
-            if doc.pageCount() > 1:
-                n, ok = QInputDialog.getInt(self, "PDF", "Page à importer :", 1, 1, doc.pageCount())
+            with open(chemin, "rb") as f:
+                pdf = f.read()
+            nombre = pdfvec.nombre_pages(pdf)
+            if nombre > 1:
+                n, ok = QInputDialog.getInt(self, "PDF", "Page à importer :", 1, 1, nombre)
                 if not ok:
                     return
                 page = n - 1
-            t = doc.pagePointSize(page)
-            k = min(200 / 72, 12000 / max(t.width(), t.height(), 1))
-            brut = doc.render(page, (t * k).toSize())
-            im = QImage(brut.size(), QImage.Format_RGB32)
-            doc.close()
-            im.fill(Qt.white)
-            qp = QPainter(im)
-            qp.drawImage(0, 0, brut)
-            qp.end()
+            a = pdfvec.rendre(pdf, page, 200, 30e6)
+            im = QImage(a.data, a.shape[1], a.shape[0], a.strides[0], QImage.Format_BGR888).copy()
         else:
             im.load(chemin)
         if im.isNull():
@@ -744,9 +756,14 @@ class Fenetre(QMainWindow):
         id_ = nouvel_id()
         self.projet.memoriser()
         self.projet.images[id_ + ext] = donnees
+        source = ""
+        if pdf:
+            source = id_ + ".pdf"
+            self.projet.images[source] = pdf
         x, y = self.modele.centre
         k = 100 / im.width()  # provisoire : 100 m de large, jusqu'au calage
-        s = Scan(id_, os.path.basename(chemin), id_ + ext, (k, 0.0, x - 50, y + k * im.height() / 2), cadre)
+        s = Scan(id_, os.path.basename(chemin), id_ + ext, (k, 0.0, x - 50, y + k * im.height() / 2), cadre,
+                 source=source, page=page)
         self.projet.scans.append(s)
         self.montrer_modele(cadre)
         self.actualiser()
@@ -757,7 +774,8 @@ class Fenetre(QMainWindow):
     def vectoriser(self):
         """Le scan devient un dessin modifiable, comme un croquis importé."""
         s = self.scan_actif()
-        d = DialogueVectorisation(self, QImage.fromData(self.projet.images[s.image]))
+        d = DialogueVectorisation(self, QImage.fromData(self.projet.images[s.image]),
+                                  self.projet.images.get(s.source, b""), s.page)
         traits = d.traits() if d.ok() else None
         d.arreter()
         if traits is None:
@@ -770,7 +788,7 @@ class Fenetre(QMainWindow):
             return
         p.memoriser()
         s = next(x for x in p.scans if x.id == s.id)
-        p.elements = [e for e in p.elements if e.id not in anciens] + op.elements_du_scan(p, s, traits)
+        p.elements = [e for e in p.elements if e.id not in anciens] + op.elements_du_scan(p, s, traits, not d.exact)
         n = replace(s, opacite=min(s.opacite, .25))
         p.remplacer("scans", s.id, n)
         self.selection = n
@@ -778,7 +796,8 @@ class Fenetre(QMainWindow):
         self.actualiser()
         self.modele.ajuster()
         self.montrer_proprietes(n)
-        self.statusBar().showMessage(f"{len(traits)} éléments tracés. Il faut maintenant caler le scan : le dessin "
+        nt = sum(t.classe == "texte" for t in traits)
+        self.statusBar().showMessage(f"{len(traits)} éléments créés, dont {nt} textes. Il faut maintenant caler le scan : le dessin "
                                      "prendra sa vraie taille.")
 
     def scan_actif(self) -> Scan:
@@ -928,6 +947,15 @@ def autotest() -> int:
     im[100:103, 50:350] = im[150:153, 50:350] = 0
     if len(vectoriser.analyser(im).traits) != 2:
         return 2
+    from .. import texte
+    img = QImage(500, 200, QImage.Format_RGB32)
+    img.fill(Qt.white)
+    qp = QPainter(img)
+    qp.setRenderHint(QPainter.Antialiasing)
+    rendu.Peintre(qp).texte(150, 120, "P10", 40)
+    qp.end()
+    if [m.texte for m in texte.lire(vectoriser.pixels_depuis_qimage(img)[1], 6)] != ["P10"]:
+        return 3
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         f.projet.enregistrer(os.path.join(d, "t.speleo"))
         Projet.ouvrir(os.path.join(d, "t.speleo"))
@@ -935,6 +963,9 @@ def autotest() -> int:
         rendu.exporter_pdf(f.projet, pdf)
         os.replace(pdf, pdf + "2")  # échoue sous Windows si l'export garde le fichier ouvert
         pdf += "2"
+        with open(pdf, "rb") as x:
+            if not pdfvec.lire(x.read(), 0).traits:
+                return 4
         from PySide6.QtPdf import QPdfDocument
         doc = QPdfDocument()
         bon = doc.load(pdf) == QPdfDocument.Error.None_ and doc.pageCount() == 2
