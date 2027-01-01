@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.spec
+# Les topographies et scans restent hors du dépôt, sauf ajout volontaire
+*.speleo
+*.secours
+*.pdf

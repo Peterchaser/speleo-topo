@@ -1,0 +1,694 @@
+"""Rendu vectoriel, commun à l'écran et au PDF. Unité du peintre : le mm papier."""
+from __future__ import annotations
+
+import math
+import random
+import re
+from functools import lru_cache
+
+from PySide6.QtCore import QMarginsF, QPointF, QRectF, QSizeF, Qt
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPageLayout, QPageSize, QPainter,
+                           QPainterPath, QPdfWriter, QPen, QPolygonF, QTransform)
+
+from . import __version__
+from .modele import COUPE, PLAN, Element, Planche, Projet, Vue
+from .symboles import AIRES, BLEU, LIGNES, NOIR, POINTS, ROUGE
+
+FORMATS = {"A4": (210, 297), "A3": (297, 420), "A2": (420, 594), "A1": (594, 841), "A0": (841, 1189)}
+ECHELLES = (50, 100, 200, 250, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000, 15000,
+            20000, 25000, 50000)
+MARGE, HAUT_CARTOUCHE = 10.0, 42.0
+POLICE = "Arial"
+
+
+# --- mise en page -----------------------------------------------------------
+def taille_feuille(pl: Planche):
+    l, h = FORMATS[pl.format]
+    return (h, l) if pl.paysage else (l, h)
+
+
+def zone_dessin(pl: Planche) -> QRectF:
+    l, h = taille_feuille(pl)
+    return QRectF(MARGE + 8, MARGE + 8, l - 2 * MARGE - 16, h - 2 * MARGE - 16 - HAUT_CARTOUCHE)
+
+
+def choisir_page(largeur_m, hauteur_m, format_=None, echelle=None, reserve=14.0):
+    """Le plus petit format pour une échelle donnée, ou la plus grande échelle
+    pour un format donné. Renvoie (format, paysage, échelle)."""
+    paysages = (True, False) if largeur_m >= hauteur_m else (False, True)
+    if not format_ and not echelle:
+        format_ = "A3"
+    echelles = [e for e in ECHELLES + (100000, 200000, 500000) if not echelle or e > echelle]
+    for e in ([echelle] if echelle else []) + echelles:
+        for f in [format_] if format_ else FORMATS:
+            for paysage in paysages:
+                z = zone_dessin(Planche("", "", f, paysage))
+                if largeur_m * 1000 / e <= z.width() and hauteur_m * 1000 / e <= z.height() - reserve:
+                    return f, paysage, e
+    return format_ or "A0", paysages[0], 1000000
+
+
+def emprise(projet: Projet, cadre: str, azimut=0.0, dessin=True):
+    """(xmin, ymin, xmax, ymax) en mètres, ou None."""
+    pos = projet.reseau.projection(azimut) if cadre == "projection" else projet.reseau.positions(cadre)
+    xs, ys = [p[0] for p in pos.values()], [p[1] for p in pos.values()]
+    if dessin:
+        for e in projet.elements:
+            if e.cadre == cadre:
+                xs.extend(p[0] for p in e.points)
+                ys.extend(p[1] for p in e.points)
+    if not xs:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+# --- outils de tracé ----------------------------------------------------------
+_JETON = re.compile(r"([MLCZO])([^MLCZO]*)")
+
+
+@lru_cache(maxsize=None)
+def trace(s: str) -> QPainterPath:
+    p = QPainterPath()
+    for c, args in _JETON.findall(s):
+        n = [float(x) for x in args.replace(",", " ").split()]
+        if c == "M":
+            p.moveTo(*n)
+        elif c == "L":
+            p.lineTo(*n)
+        elif c == "C":
+            p.cubicTo(*n)
+        elif c == "O":
+            p.addEllipse(QPointF(n[0], n[1]), n[2], n[2])
+        else:
+            p.closeSubpath()
+    return p
+
+
+def chemin(points, ferme=False, lisse=False) -> QPainterPath:
+    p = QPainterPath()
+    if not points:
+        return p
+    if lisse and len(points) > 2:  # Catmull-Rom
+        n = len(points)
+        p.moveTo(*points[0])
+        for i in range(n if ferme else n - 1):
+            p0 = points[i - 1] if i or ferme else points[0]
+            p1, p2 = points[i], points[(i + 1) % n]
+            p3 = points[(i + 2) % n] if ferme or i + 2 < n else p2
+            p.cubicTo(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6,
+                      p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, *p2)
+    else:
+        p.addPolygon(QPolygonF([QPointF(*a) for a in points]))
+    if ferme:
+        p.closeSubpath()
+    return p
+
+
+class Repere:
+    """Conversion monde (m, y vers le haut) -> papier (mm, y vers le bas)."""
+
+    def __init__(self, centre, echelle, milieu=(0.0, 0.0)):
+        self.k = 1000.0 / echelle
+        self.cx, self.cy = centre
+        self.mx, self.my = milieu
+
+    def mm(self, p):
+        return self.mx + (p[0] - self.cx) * self.k, self.my - (p[1] - self.cy) * self.k
+
+    def monde(self, p):
+        return self.cx + (p[0] - self.mx) / self.k, self.cy - (p[1] - self.my) / self.k
+
+
+class Peintre:
+    """Enveloppe QPainter : épaisseurs et textes en mm, minimum lisible à l'écran."""
+
+    def __init__(self, qp: QPainter, mini=0.0):
+        self.qp, self.mini = qp, mini
+
+    def stylo(self, couleur=NOIR, ep=0.2, style="plein"):
+        ep = max(ep, self.mini)
+        pen = QPen(QColor(couleur), ep, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        if style != "plein":
+            pen.setCapStyle(Qt.FlatCap)
+            m = (1.6, 0.9) if style == "tirets" else (0.35, 0.6)
+            pen.setDashPattern([m[0] / ep, m[1] / ep])
+        return pen
+
+    def tracer(self, path, couleur=NOIR, ep=0.2, style="plein", fond=None):
+        self.qp.setPen(self.stylo(couleur, ep, style) if ep else Qt.NoPen)
+        self.qp.setBrush(QBrush(QColor(fond)) if fond else Qt.NoBrush)
+        self.qp.drawPath(path)
+
+    def rect(self, r, couleur=NOIR, ep=0.2, fond=None, style="plein"):
+        p = QPainterPath()
+        p.addRect(r)
+        self.tracer(p, couleur, ep, style, fond)
+
+    def texte(self, x, y, s, h=2.5, couleur=NOIR, gras=False, angle=0.0, ancre="g", halo=False):
+        """Texte en contours vectoriels ; (x, y) = ligne de base. Renvoie la largeur en mm."""
+        lignes = s.split("\n")
+        f = _police(gras)
+        fm = QFontMetricsF(f)
+        k = h / 72.0  # police de référence : capitales ~72 unités
+        larg = max(fm.horizontalAdvance(l) for l in lignes) * k
+        self.qp.save()
+        self.qp.translate(x, y)
+        self.qp.rotate(angle)
+        self.qp.scale(k, k)
+        p = QPainterPath()
+        for i, l in enumerate(lignes):
+            w = fm.horizontalAdvance(l)
+            p.addText(QPointF({"g": 0, "c": -w / 2, "d": -w}[ancre], i * 135), f, l)
+        if halo:
+            self.qp.strokePath(p, QPen(QColor("white"), 30, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        self.qp.fillPath(p, QColor(couleur))
+        self.qp.restore()
+        return larg
+
+    def symbole(self, x, y, code, angle=0.0, taille=1.0):
+        t = QTransform().translate(x, y).rotate(angle).scale(taille, taille)
+        for s, couleur, rempli in POINTS.get(code, POINTS["autre"])[1]:
+            self.tracer(t.map(trace(s)), couleur, 0 if rempli else .18, fond=couleur if rempli else None)
+
+    def fleche(self, a, b, couleur=NOIR, ep=.18, long=2.2):
+        ang = math.atan2(b[1] - a[1], b[0] - a[0])
+        p = QPainterPath(QPointF(*a))
+        p.lineTo(*b)
+        self.tracer(p, couleur, ep)
+        t = QPainterPath(QPointF(*b))
+        for s in (.3, -.3):
+            t.lineTo(b[0] - long * math.cos(ang + s), b[1] - long * math.sin(ang + s))
+        t.closeSubpath()
+        self.tracer(t, couleur, 0, fond=couleur)
+
+
+@lru_cache(maxsize=2)
+def _police(gras):
+    f = QFont(POLICE)
+    f.setStyleHint(QFont.SansSerif)
+    f.setPixelSize(100)
+    f.setBold(gras)
+    return f
+
+
+def _points_sur(pts, pas, ferme=False):
+    """(x, y, angle) tous les `pas` mm le long d'une polyligne."""
+    if ferme:
+        pts = list(pts) + [pts[0]]
+    reste = pas / 2
+    for a, b in zip(pts, pts[1:]):
+        d = math.dist(a, b)
+        if d < 1e-9:
+            continue
+        ang = math.atan2(b[1] - a[1], b[0] - a[0])
+        while reste <= d:
+            yield a[0] + (b[0] - a[0]) * reste / d, a[1] + (b[1] - a[1]) * reste / d, ang
+            reste += pas
+        reste -= d
+
+
+def _ligne(pt: Peintre, e: Element, path, mm):
+    _, couleur, ep, style, ornement = LIGNES.get(e.type, LIGNES["autre"])
+    pt.tracer(path, couleur, ep, style)
+    if not ornement:
+        return
+    sens = -1 if e.inverse else 1
+    p = QPainterPath()
+    if ornement == "fleche":
+        for x, y, a in _points_sur(mm, 14, e.ferme):
+            a += math.pi if e.inverse else 0
+            p.moveTo(x + 1.1 * math.cos(a), y + 1.1 * math.sin(a))
+            for s in (2.5, -2.5):
+                p.lineTo(x + 1.1 * math.cos(a + s), y + 1.1 * math.sin(a + s))
+            p.closeSubpath()
+        pt.tracer(p, couleur, 0, fond=couleur)
+        return
+    # y vers le bas : la gauche du tracé est à angle - 90°
+    pas, h = {"dents": (1.1, .9), "triangles": (3, 2), "festons": (1.6, .8)}[ornement]
+    for x, y, a in _points_sur(mm, pas, e.ferme):
+        n = a - sens * math.pi / 2
+        bout = (x + h * math.cos(n), y + h * math.sin(n))
+        if ornement == "dents":
+            p.moveTo(x, y)
+            p.lineTo(*bout)
+        else:
+            dx, dy = pas / 2.4 * math.cos(a), pas / 2.4 * math.sin(a)
+            p.moveTo(x - dx, y - dy)
+            if ornement == "festons":
+                p.quadTo(QPointF(*bout), QPointF(x + dx, y + dy))
+            else:
+                p.lineTo(*bout)
+                p.lineTo(x + dx, y + dy)
+    pt.tracer(p, couleur, .15)
+
+
+def _aire(pt: Peintre, e: Element, path, clip: QRectF):
+    _, couleur, motif = AIRES.get(e.type, AIRES["autre"])
+    b = path.boundingRect()
+    vis = b.intersected(clip)
+    if vis.isEmpty():
+        return
+    if motif == "plein":
+        pt.tracer(path, NOIR, .2, fond="#c9c9c9")
+        return
+    qp = pt.qp
+    if motif in ("hachures", "croise"):
+        qp.save()
+        qp.setClipPath(path, Qt.IntersectClip)
+        pt.tracer(path, couleur, 0, fond="#e8f1f9")
+        p = QPainterPath()
+        pas = 1.2
+        # grille absolue (par rapport à l'aire) : stable quand on se déplace
+        y = b.top() + math.floor((vis.top() - b.top()) / pas) * pas
+        while y < vis.bottom():
+            p.moveTo(vis.left(), y)
+            p.lineTo(vis.right(), y)
+            y += pas
+        if motif == "croise":
+            x = b.left() + math.floor((vis.left() - b.left()) / pas) * pas
+            while x < vis.right():
+                p.moveTo(x, vis.top())
+                p.lineTo(x, vis.bottom())
+                x += pas
+        pt.tracer(p, couleur, .1)
+        qp.restore()
+        pt.tracer(path, couleur, .15)
+        return
+    pas = 3.6
+    i0, i1 = int((vis.left() - b.left()) // pas), int((vis.right() - b.left()) // pas)
+    j0, j1 = int((vis.top() - b.top()) // pas), int((vis.bottom() - b.top()) // pas)
+    if (i1 - i0 + 1) * (j1 - j0 + 1) > 20000:
+        pt.tracer(path, couleur, .1, "points")
+        return
+    for j in range(j0, j1 + 1):
+        for i in range(i0, i1 + 1):
+            rnd = random.Random(f"{e.id}/{i}/{j}")
+            x = b.left() + (i + .5 + .25 * rnd.uniform(-1, 1)) * pas
+            y = b.top() + (j + .5 + .25 * rnd.uniform(-1, 1)) * pas
+            if path.contains(QPointF(x, y)):
+                fixe = motif in ("argile", "coulee", "neige")
+                pt.symbole(x, y, motif, 0 if fixe else rnd.uniform(0, 360), rnd.uniform(.65, 1.15))
+
+
+def largeur_texte(s, h, gras=False):
+    fm = QFontMetricsF(_police(gras))
+    return max(fm.horizontalAdvance(l) for l in s.split("\n")) * h / 72
+
+
+def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = None):
+    """`bord` : sur une planche, les textes sont ramenés à l'intérieur de la vue."""
+    h = 2.4 * e.taille
+
+    def rentrer(x, ancre="g"):
+        if bord is None or not bord.contains(QPointF(*mm[0])):
+            return x
+        w = largeur_texte(e.texte or "?", h)
+        g = x if ancre == "g" else x - w
+        g = max(min(g, bord.right() - w - 1), bord.left() + 1)
+        return g if ancre == "g" else g + w
+    if e.genre == "texte":
+        x, y = mm[0]
+        pt.texte(rentrer(x) if not e.angle else x, y, e.texte or "?", h, angle=e.angle, halo=True)
+    elif e.genre == "fleche" and len(mm) > 1:  # points : bout de la flèche, puis texte
+        bout, pied = mm[0], mm[1]
+        pt.fleche(pied, bout)
+        droite = pied[0] >= bout[0]
+        x = rentrer(pied[0] + (1 if droite else -1), "g" if droite else "d")
+        pt.texte(x, pied[1] + h * .5, e.texte or "?", h, ancre="g" if droite else "d", halo=True)
+    elif e.genre == "cote" and len(mm) > 1:
+        a, b = mm[0], mm[1]
+        d = math.dist(a, b)
+        if d < .5:
+            return
+        ang = math.atan2(b[1] - a[1], b[0] - a[0])
+        nx, ny = math.sin(ang), -math.cos(ang)
+        c = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+        long = min(2.2, d / 3)
+        pt.fleche(c, a, long=long)
+        pt.fleche(c, b, long=long)
+        p = QPainterPath()
+        for q in (a, b):
+            p.moveTo(q[0] - 1.5 * nx, q[1] - 1.5 * ny)
+            p.lineTo(q[0] + 1.5 * nx, q[1] + 1.5 * ny)
+        pt.tracer(p, NOIR, .18)
+        deg = math.degrees(ang)
+        if not -90 < deg <= 90:
+            deg, nx, ny = deg + 180, -nx, -ny
+        txt = e.texte or (f"{metres:.1f} m".replace(".", ",") if metres is not None else "?")
+        pt.texte(c[0] + nx, c[1] + ny, txt, h, angle=deg, ancre="c", halo=True)
+
+
+# --- contenu d'une vue --------------------------------------------------------
+class Cache:
+    """Chemins et emprises en mètres, recalculés seulement si l'élément change."""
+
+    def __init__(self):
+        self._e, self._img = {}, {}
+
+    def element(self, e: Element):
+        c = self._e.get(e.id)
+        if c is None or c[0] is not e:
+            path = chemin(e.points, e.ferme or e.genre == "aire", e.lisse)
+            c = self._e[e.id] = (e, path, path.controlPointRect())
+        return c[1], c[2]
+
+    def image(self, projet, nom):
+        if nom not in self._img:
+            self._img[nom] = QImage.fromData(projet.images[nom])
+        return self._img[nom]
+
+
+def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRectF, cache: Cache,
+                     planche=False):
+    """`clip` : rectangle visible, en mm."""
+    qp = pt.qp
+    a, b = rep.monde((clip.left(), clip.bottom())), rep.monde((clip.right(), clip.top()))
+    marge = 8 / rep.k
+    visible = QRectF(a[0] - marge, a[1] - marge, b[0] - a[0] + 2 * marge, b[1] - a[1] + 2 * marge)
+    vers_mm = QTransform(rep.k, 0, 0, -rep.k, rep.mx - rep.cx * rep.k, rep.my + rep.cy * rep.k)
+
+    if v.scans:
+        for s in projet.scans:
+            if s.cadre == v.cadre and s.visible and s.image in projet.images:
+                A, B = complex(*s.transfo[:2]), complex(*s.transfo[2:])
+                qp.save()
+                qp.setOpacity(s.opacite)
+                qp.setRenderHint(QPainter.SmoothPixmapTransform)
+                # monde = A (px - i py) + B
+                qp.setTransform(QTransform(A.real, A.imag, A.imag, -A.real, B.real, B.imag) * vers_mm
+                                * qp.transform())
+                qp.drawImage(QPointF(0, 0), cache.image(projet, s.image))
+                qp.restore()
+    if v.grille:
+        _grille(pt, rep, clip)
+
+    fin = pt.mini < 2.5  # vu de très loin à l'écran, motifs et symboles sont illisibles
+    elements = []
+    if v.cadre != "projection":
+        for e in projet.elements:
+            if e.cadre == v.cadre:
+                path, boite = cache.element(e)
+                if boite.adjusted(-1e-3, -1e-3, 1e-3, 1e-3).intersects(visible):
+                    elements.append((e, path))
+    if v.dessin:
+        ordre = {"aire": 0, "ligne": 1, "point": 2}
+        for e, path in sorted((x for x in elements if x[0].genre in ordre), key=lambda x: ordre[x[0].genre]):
+            if e.genre in ("point", "aire") and not fin:
+                continue
+            if e.genre == "point":
+                x, y = rep.mm(e.points[0])
+                pt.symbole(x, y, e.type, e.angle, e.taille)
+                if e.texte:
+                    pt.texte(x + 1.8, y + .9, e.texte, 2.2, halo=True)
+            elif e.genre == "aire":
+                _aire(pt, e, vers_mm.map(path), clip)
+            else:
+                _ligne(pt, e, vers_mm.map(path), [rep.mm(p) for p in e.points])
+
+    res = projet.reseau
+    pos = res.projection(v.azimut) if v.cadre == "projection" else res.positions(v.cadre)
+    if v.squelette and pos:
+        seul = not v.dessin
+        plein, leger = QPainterPath(), QPainterPath()
+        for i, (s1, s2, vis) in enumerate(res.visees):
+            if v.cadre == COUPE and i in res.coupures:
+                continue  # visée qui referme une boucle : discontinue en développé
+            p, q = pos[s1], pos[s2]
+            if (max(p[0], q[0]) < visible.left() or min(p[0], q[0]) > visible.right()
+                    or max(p[1], q[1]) < visible.top() or min(p[1], q[1]) > visible.bottom()):
+                continue
+            c = leger if vis.surface else plein
+            c.moveTo(*rep.mm(p))
+            c.lineTo(*rep.mm(q))
+        pt.tracer(plein, NOIR if seul else ROUGE, .35 if seul else .13)
+        pt.tracer(leger, "#888888", .15, "tirets")
+    if v.stations and pos and fin:
+        for k, p in pos.items():
+            if visible.contains(QPointF(*p)):
+                x, y = rep.mm(p)
+                c = QPainterPath()
+                c.addEllipse(QPointF(x, y), .4, .4)
+                pt.tracer(c, ROUGE, .15, fond="white")
+                pt.texte(x + .8, y - .6, k.split(":", 1)[1], 1.5, ROUGE)
+    if v.textes and fin:
+        for e, _ in elements:
+            if e.genre in ("texte", "fleche", "cote"):
+                m = math.dist(*e.points[:2]) if e.genre == "cote" and len(e.points) > 1 else None
+                _annotation(pt, e, [rep.mm(p) for p in e.points], m, clip if planche else None)
+
+
+def pas_rond(metres):
+    """Plus grand 1, 2 ou 5 × 10^n inférieur ou égal à `metres`."""
+    b = 10 ** math.floor(math.log10(metres))
+    return max(m * b for m in (1, 2, 5) if m * b <= metres * (1 + 1e-9))
+
+
+def nombre(x):
+    return f"{x:,.10g}".replace(",", " ").replace(".", ",")
+
+
+def _grille(pt, rep, clip):
+    pas = pas_rond(50 / rep.k)
+    a, b = rep.monde((clip.left(), clip.bottom())), rep.monde((clip.right(), clip.top()))
+    p = QPainterPath()
+    for axe in (0, 1):
+        n = math.ceil(a[axe] / pas)
+        while n * pas <= b[axe]:
+            c = n * pas
+            m = rep.mm((c, c))[axe]
+            if axe == 0:
+                p.moveTo(m, clip.top())
+                p.lineTo(m, clip.bottom())
+                pt.texte(m + .5, clip.top() + 2.2, nombre(c), 1.6, "#888888")
+            else:
+                p.moveTo(clip.left(), m)
+                p.lineTo(clip.right(), m)
+                pt.texte(clip.left() + .5, m - .5, nombre(c), 1.6, "#888888")
+            n += 1
+    pt.tracer(p, "#b5b5b5", .08)
+
+
+# --- planche complète ---------------------------------------------------------
+def rect_vue(v: Vue) -> QRectF:
+    return QRectF(v.pos[0], v.pos[1], v.dim[0], v.dim[1])
+
+
+def repere_vue(v: Vue) -> Repere:
+    c = rect_vue(v).center()
+    return Repere(v.centre, v.echelle, (c.x(), c.y()))
+
+
+def rect_detail(parent: Vue, enfant: Vue) -> QRectF:
+    """Zone couverte par le détail, en mm dans la vue parente."""
+    r = repere_vue(parent)
+    l, h = enfant.dim[0] * enfant.echelle / 1000, enfant.dim[1] * enfant.echelle / 1000
+    a = r.mm((enfant.centre[0] - l / 2, enfant.centre[1] + h / 2))
+    return QRectF(a[0], a[1], l * r.k, h * r.k)
+
+
+def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mini=0.0):
+    pt = Peintre(qp, mini)
+    L, H = taille_feuille(pl)
+    numeros = {v.id: i + 1 for i, p in enumerate(projet.planches) for v in p.vues}
+    reperes = projet.reperes_details()
+    for v in pl.vues:
+        r = rect_vue(v)
+        qp.save()
+        qp.setClipRect(r, Qt.IntersectClip)
+        dessiner_contenu(pt, projet, v, repere_vue(v), r, cache, planche=True)
+        for p2, enfant in projet.toutes_vues():
+            if enfant.parent == v.id and enfant.cadre == v.cadre:
+                _renvoi(pt, rect_detail(v, enfant), reperes[enfant.id], numeros[enfant.id], r)
+        qp.restore()
+        _habillage_vue(pt, v, r, reperes.get(v.id), numeros.get(v.parent))
+    for e in pl.annotations:
+        _annotation(pt, e, e.points)
+    if pl.legende:
+        _legende(pt, projet, pl)
+    _cadre_feuille(pt, L, H)
+    _cartouche(pt, projet, pl, L, H)
+
+
+def _renvoi(pt, z: QRectF, lettre, feuille, limite):
+    pt.rect(z, BLEU, .3, style="tirets")
+    vis = z.intersected(limite)
+    y = vis.top() - 1 if vis.top() - 4 > limite.top() else vis.top() + 3.5
+    x = min(max(vis.left() + .5, limite.left() + .5), limite.right() - 24)
+    pt.texte(x, y, f"{lettre}  (feuille {feuille})", 2.4, BLEU, gras=True, halo=True)
+
+
+def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent):
+    if lettre:
+        pt.rect(r, BLEU, .35)
+    y = r.bottom() + 4.5
+    titre = f"DÉTAIL {lettre}" + (f" : {v.titre}" if v.titre else "") if lettre else v.titre
+    x = r.left()
+    if titre:
+        x += pt.texte(x, y, titre, 3.2, gras=True) + 3
+    info = f"Éch. 1:{nombre(v.echelle)}"
+    if feuille_parent:
+        info += f"  (repéré feuille {feuille_parent})"
+    elif v.cadre == "projection":
+        info += f"  (vue vers {v.azimut:.0f}°)"
+    pt.texte(x, y, info, 2.4)
+    _barre_echelle(pt, r.right(), y, v.echelle, r.width())
+    if v.cadre == PLAN:
+        _nord(pt, r.right() - 6, r.top() + 4)
+
+
+def _barre_echelle(pt, droite, y, echelle, largeur):
+    m = pas_rond(min(50, largeur / 3) * echelle / 1000)
+    l = m * 1000 / echelle
+    w = pt.texte(droite, y, f"{nombre(m)} m", 2.2, ancre="d")
+    x = droite - w - 1.5 - l
+    for i in range(4):
+        pt.rect(QRectF(x + i * l / 4, y - 1.5, l / 4, 1.5), NOIR, .12, NOIR if i % 2 == 0 else "white")
+    pt.texte(x - 1, y, "0", 2.2, ancre="d")
+
+
+def _nord(pt, x, y):
+    for s, f in ((1, "white"), (-1, NOIR)):
+        p = QPainterPath(QPointF(x, y))
+        p.lineTo(x + s * 2.6, y + 11)
+        p.lineTo(x, y + 8.8)
+        p.closeSubpath()
+        pt.tracer(p, NOIR, .2, fond=f)
+    pt.texte(x, y + 15, "N", 3, gras=True, ancre="c", halo=True)
+
+
+def _legende(pt, projet, pl):
+    utilises = {"point": set(), "ligne": set(), "aire": set()}
+    for v in pl.vues:
+        if v.dessin:
+            r = repere_vue(v)
+            z = rect_vue(v)
+            a, b = r.monde((z.left(), z.bottom())), r.monde((z.right(), z.top()))
+            for e in projet.elements:
+                if e.cadre == v.cadre and e.genre in utilises and any(
+                        a[0] <= x <= b[0] and a[1] <= y <= b[1] for x, y in e.points):
+                    utilises[e.genre].add(e.type)
+    from .symboles import TABLES
+    entrees = [(g, t) for g in utilises for t in TABLES[g] if t in utilises[g]]
+    if not entrees:
+        return
+    L, H = taille_feuille(pl)
+    largeur = L - 2 * MARGE - _largeur_cartouche(L) - 4
+    if largeur < 45:
+        return
+    x0, y0 = MARGE + 3, H - MARGE - HAUT_CARTOUCHE + 5
+    pt.texte(x0, y0, "LÉGENDE", 2.6, gras=True)
+    lignes, col = 7, 46
+    places = lignes * max(1, int(largeur // col))
+    for n, (g, t) in enumerate(entrees[:places]):
+        x, y = x0 + n // lignes * col, y0 + 5 + n % lignes * 4.8
+        if g == "point":
+            pt.symbole(x + 4, y - .8, t, taille=.95)
+        else:
+            e = Element("legende", g, t, ((x, y + .8), (x + 8, y + .8), (x + 8, y - 2.4), (x, y - 2.4)),
+                        ferme=True)
+            if g == "aire":
+                _aire(pt, e, chemin(e.points, True), QRectF(x - 1, y - 4, 12, 8))
+            else:
+                l = Element("legende", g, t, ((x, y - .8), (x + 8, y - .8)))
+                _ligne(pt, l, chemin(l.points), l.points)
+        pt.texte(x + 10, y, TABLES[g][t][0], 1.9)
+    if len(entrees) > places:
+        pt.texte(x0 + 22, y0, f"({len(entrees) - places} symboles non affichés, faute de place)", 1.8)
+
+
+def _cadre_feuille(pt, L, H):
+    ext, inte = QRectF(MARGE - 5, MARGE - 5, L - 2 * MARGE + 10, H - 2 * MARGE + 10), \
+        QRectF(MARGE, MARGE, L - 2 * MARGE, H - 2 * MARGE)
+    pt.rect(ext, NOIR, .15)
+    pt.rect(inte, NOIR, .6)
+    nx, ny = max(2, round(inte.width() / 50)), max(2, round(inte.height() / 50))
+    p = QPainterPath()
+    for i in range(nx):
+        x = inte.left() + (i + .5) * inte.width() / nx
+        for y in (MARGE - 1.5, H - MARGE + 3.5):
+            pt.texte(x, y, str(i + 1), 2, ancre="c")
+        if i:
+            x = inte.left() + i * inte.width() / nx
+            for y in (MARGE - 5, H - MARGE):
+                p.moveTo(x, y)
+                p.lineTo(x, y + 5)
+    for j in range(ny):
+        y = inte.top() + (j + .5) * inte.height() / ny
+        for x in (MARGE - 2.5, L - MARGE + 2.5):
+            pt.texte(x, y + 1, chr(65 + j), 2, ancre="c")
+        if j:
+            y = inte.top() + j * inte.height() / ny
+            for x in (MARGE - 5, L - MARGE):
+                p.moveTo(x, y)
+                p.lineTo(x + 5, y)
+    pt.tracer(p, NOIR, .15)
+
+
+def _largeur_cartouche(L):
+    return min(180.0, L - 2 * MARGE)
+
+
+def _ajuste(pt, x, y, s, h, larg, **k):
+    """Texte réduit si nécessaire pour tenir dans `larg` mm."""
+    w = largeur_texte(s, h, k.get("gras", False))
+    pt.texte(x, y, s, h * min(1, larg / w) if w else h, **k)
+
+
+def _cartouche(pt, projet, pl, L, H):
+    i, res = projet.infos, projet.reseau
+    l, h = _largeur_cartouche(L), HAUT_CARTOUCHE
+    x, y = L - MARGE - l, H - MARGE - h
+    pt.rect(QRectF(x, y, l, h), NOIR, .5, "white")
+    c1, c2 = l * .5, l * .78
+    p = QPainterPath()
+    for a, b in (((c1, 0), (c1, h)), ((c2, 0), (c2, h)), ((0, 22), (c1, 22)), ((c1, 10.5), (l, 10.5)),
+                 ((c1, 21), (l, 21)), ((c1, 31.5), (l, 31.5))):
+        p.moveTo(x + a[0], y + a[1])
+        p.lineTo(x + b[0], y + b[1])
+    pt.tracer(p, NOIR, .2)
+    _ajuste(pt, x + 3, y + 9, i.titre, 5.5, c1 - 6, gras=True)
+    _ajuste(pt, x + 3, y + 15, i.lieu, 2.5, c1 - 6)
+    _ajuste(pt, x + 3, y + 20, i.societe, 2.5, c1 - 6)
+    _ajuste(pt, x + 3, y + 28, pl.nom, 3.6, c1 - 6, gras=True)
+    _ajuste(pt, x + 3, y + 33.5, f"Topographie : {i.equipe}", 2, c1 - 6)
+    _ajuste(pt, x + 3, y + 37, i.notes, 2, c1 - 6)
+    ech = {v.echelle for v in pl.vues}
+    num = next((n + 1 for n, q in enumerate(projet.planches) if q.id == pl.id), 1)
+    cases = [(c1, c2, 0, "Développement", f"{nombre(round(res.developpement))} m"),
+             (c2, l, 0, "Dénivelé", f"{nombre(round(res.denivele))} m"),
+             (c1, c2, 10.5, "Dessin", i.dessin), (c2, l, 10.5, "Date", i.dates),
+             (c1, c2, 21, "Échelle", f"1:{nombre(ech.pop())}" if len(ech) == 1 else "voir les vues"),
+             (c2, l, 21, "Format", pl.format),
+             (c1, c2, 31.5, "Logiciel", f"SpéléoTopo {__version__}"),
+             (c2, l, 31.5, "Feuille", f"{num} / {max(1, len(projet.planches))}")]
+    for a, b, dy, nom, val in cases:
+        pt.texte(x + a + 2, y + dy + 3.2, nom, 1.6, "#666666")
+        _ajuste(pt, x + a + 2, y + dy + 8.2, val, 3, b - a - 4)
+
+
+def exporter_pdf(projet: Projet, chemin_pdf: str, planches=None):
+    planches = list(planches or projet.planches)
+    if not planches:
+        raise ValueError("Aucune planche à exporter.")
+    w = QPdfWriter(chemin_pdf)
+    w.setResolution(1200)
+    w.setTitle(projet.infos.titre)
+    w.setCreator(f"SpéléoTopo {__version__}")
+    cache, qp = Cache(), None
+    for pl in planches:
+        L, H = taille_feuille(pl)
+        w.setPageLayout(QPageLayout(QPageSize(QSizeF(L, H), QPageSize.Millimeter, pl.format,
+                                              QPageSize.ExactMatch),
+                                    QPageLayout.Portrait, QMarginsF(0, 0, 0, 0)))
+        if qp is None:
+            qp = QPainter()
+            if not qp.begin(w):
+                raise OSError("Impossible d'écrire ce PDF. Est-il ouvert dans un autre logiciel ?")
+        else:
+            w.newPage()
+        qp.resetTransform()
+        k = w.resolution() / 25.4
+        qp.scale(k, k)
+        dessiner_planche(qp, projet, pl, cache)
+    if not qp.end():
+        raise OSError("L'écriture du PDF a échoué (disque plein ?).")

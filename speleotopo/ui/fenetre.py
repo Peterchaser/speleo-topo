@@ -1,0 +1,809 @@
+"""Fenêtre principale : arbre à gauche, zone graphique au centre, propriétés à droite."""
+from __future__ import annotations
+
+import os
+import sys
+import traceback
+from dataclasses import replace
+
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QImage, QKeySequence, QPainter, QPixmap
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog, QFormLayout,
+                               QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+                               QMessageBox, QPushButton, QStackedWidget, QTabWidget, QToolBar, QTreeWidget,
+                               QTreeWidgetItem, QWidget)
+
+from .. import __version__, rendu, therion, topodroid
+from .. import operations as op
+from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, nouvel_id
+from ..symboles import AIRES, LIGNES, POINTS, TABLES
+from . import dialogues as dlg
+from .canevas import CanevasModele, CanevasPlanche
+
+FILTRE = "Projet SpéléoTopo (*.speleo)"
+NOMS_CADRES = {PLAN: "Plan", COUPE: "Coupe développée"}
+
+
+def icone(genre, code) -> QIcon:
+    pm = QPixmap(56, 56)
+    pm.fill(Qt.white)
+    qp = QPainter(pm)
+    qp.setRenderHint(QPainter.Antialiasing)
+    qp.translate(28, 28)
+    qp.scale(13, 13)
+    pt = rendu.Peintre(qp)
+    if genre == "point":
+        pt.symbole(0, 0, code)
+    elif genre == "ligne":
+        e = Element("i", genre, code, ((-2, .5), (2, .5)))
+        rendu._ligne(pt, e, rendu.chemin(e.points), e.points)
+    else:
+        e = Element("i", genre, code, ((-2, -2), (2, -2), (2, 2), (-2, 2)))
+        rendu._aire(pt, e, rendu.chemin(e.points, True), QRectF(-3, -3, 6, 6))
+    qp.end()
+    return QIcon(pm)
+
+
+class Fenetre(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.projet = Projet()
+        self.selection = None
+        self.pos_texte = QLabel()
+        self.modele = CanevasModele(self)
+        self.feuille = CanevasPlanche(self)
+        self.pile = QStackedWidget()
+        self.pile.addWidget(self.modele)
+        self.pile.addWidget(self.feuille)
+        self.setCentralWidget(self.pile)
+        self.statusBar().addPermanentWidget(self.pos_texte)
+        for c in (self.modele, self.feuille):
+            c.message.connect(self.statusBar().showMessage)
+            c.selection.connect(self.montrer_proprietes)
+            c.change.connect(self.actualiser)
+            c.fin_outil.connect(lambda: self.activer("selection"))
+        self.modele.zone_choisie.connect(self.detail_depuis_modele)
+        self.modele.cheminement.connect(self.fin_cheminement)
+        self.modele.points_scan.connect(self.fin_points_scan)
+        self.feuille.detail_choisi.connect(self.creer_detail)
+        self._docks()
+        self._menus()
+        self.secours = QTimer(self, interval=180_000)
+        self.secours.timeout.connect(self._copie_secours)
+        self.secours.start()
+        self.resize(1400, 880)
+        self.actualiser()
+        self.activer("selection")
+
+    # --- construction ---
+    def _docks(self):
+        self.arbre = QTreeWidget()
+        self.arbre.setHeaderHidden(True)
+        self.arbre.itemClicked.connect(self._clic_arbre)
+        self.arbre.itemDoubleClicked.connect(self._double_clic_arbre)
+        self.arbre.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.arbre.customContextMenuRequested.connect(self._menu_arbre)
+        d = QDockWidget("Arbre")
+        d.setObjectName("arbre")
+        d.setWidget(self.arbre)
+        self.addDockWidget(Qt.LeftDockWidgetArea, d)
+        self.palette_ = QTabWidget()
+        self.listes = {}
+        for genre, titre, table in (("ligne", "Lignes", LIGNES), ("aire", "Remplissages", AIRES),
+                                    ("point", "Symboles", POINTS)):
+            l = QListWidget()
+            l.setIconSize(QSize(28, 28))
+            for code, x in table.items():
+                if code != "autre":
+                    it = QListWidgetItem(icone(genre, code), x[0])
+                    it.setData(Qt.UserRole, code)
+                    l.addItem(it)
+            l.itemClicked.connect(lambda it, g=genre: self.activer(g, it.data(Qt.UserRole)))
+            self.listes[genre] = l
+            self.palette_.addTab(l, titre)
+        d2 = QDockWidget("Dessin")
+        d2.setObjectName("dessin")
+        d2.setWidget(self.palette_)
+        self.addDockWidget(Qt.LeftDockWidgetArea, d2)
+        self.props = QDockWidget("Propriétés")
+        self.props.setObjectName("proprietes")
+        self.props.setMinimumWidth(270)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.props)
+
+    def _action(self, menu, texte, f, touche=None, aide=""):
+        a = QAction(texte, self)
+        a.triggered.connect(lambda *_: self.proteger(f))
+        if touche:
+            a.setShortcut(QKeySequence(touche))
+        a.setStatusTip(aide)
+        menu.addAction(a)
+        return a
+
+    def _menus(self):
+        b = self.menuBar()
+        m = b.addMenu("&Fichier")
+        self._action(m, "Nouveau", self.nouveau, "Ctrl+N")
+        self._action(m, "Ouvrir…", self.ouvrir, "Ctrl+O")
+        self._action(m, "Enregistrer", self.enregistrer, "Ctrl+S")
+        self._action(m, "Enregistrer sous…", self.enregistrer_sous, "Ctrl+Shift+S")
+        m.addSeparator()
+        self._action(m, "Importer un relevé TopoDroid (.zip)…", self.importer_topodroid, "Ctrl+I")
+        self._action(m, "Importer un squelette Therion (.th)…", self.importer_therion)
+        self._action(m, "Importer un scan (image ou PDF)…", self.importer_scan, "Ctrl+Shift+I")
+        m.addSeparator()
+        self._action(m, "Exporter le PDF…", self.exporter_pdf, "Ctrl+E")
+        m.addSeparator()
+        self._action(m, "Quitter", self.close, "Ctrl+Q")
+        m = b.addMenu("&Édition")
+        self._action(m, "Annuler", self.annuler, "Ctrl+Z")
+        self._action(m, "Refaire", self.refaire, "Ctrl+Y")
+        m.addSeparator()
+        self._action(m, "Informations du projet…", self.editer_infos)
+        m = b.addMenu("&Topographie")
+        self._action(m, "Raccorder deux relevés…", self.raccorder)
+        self._action(m, "Modifier les visées…", self.editer_releve)
+        self._action(m, "État du réseau", self.etat_reseau)
+        m = b.addMenu("&Scan")
+        self._action(m, "Caler par la barre d'échelle…", self.caler_echelle)
+        self._action(m, "Caler sur des points connus…", self.caler_points)
+        self._action(m, "Tracer le squelette sur le scan", lambda: self.activer("cheminement"))
+        m = b.addMenu("&Planches")
+        self._action(m, "Nouvelle vue d'ensemble (plan)…", lambda: self.nouvelle_planche(PLAN))
+        self._action(m, "Nouvelle vue d'ensemble (coupe développée)…", lambda: self.nouvelle_planche(COUPE))
+        self._action(m, "Nouvelle vue d'ensemble (coupe projetée)…", lambda: self.nouvelle_planche("projection"))
+        self._action(m, "Créer un détail (tracer un rectangle)", lambda: self.activer("zone"), "D")
+        m.addSeparator()
+        self._action(m, "Monter la planche", lambda: self.deplacer_planche(-1))
+        self._action(m, "Descendre la planche", lambda: self.deplacer_planche(1))
+        m = b.addMenu("&Affichage")
+        self._action(m, "Tout cadrer", self.cadrer, "F")
+        for nom, champ in (("Squelette", "squelette"), ("Stations", "stations"), ("Dessin", "dessin"),
+                           ("Annotations", "textes"), ("Scans", "scans"), ("Grille", "grille")):
+            a = QAction(nom, self, checkable=True, checked=getattr(self.modele.affichage, champ))
+            a.toggled.connect(lambda v, c=champ: self._afficher(c, v))
+            m.addAction(a)
+        m = b.addMenu("&?")
+        self._action(m, "À propos", lambda: QMessageBox.about(
+            self, "SpéléoTopo", f"SpéléoTopo {__version__}\nMise au propre de topographies de grottes."))
+
+        t = QToolBar("Outils")
+        t.setObjectName("outils")
+        self.addToolBar(t)
+        g = QActionGroup(self)
+        self.boutons = {}
+        for outil, texte, touche in (("selection", "Sélection", "Escape"), ("ligne", "Ligne", "L"),
+                                     ("aire", "Remplissage", "R"), ("point", "Symbole", "S"),
+                                     ("texte", "Texte", "T"), ("fleche", "Annotation fléchée", "A"),
+                                     ("cote", "Cote", "C"), ("zone", "Détail", ""),
+                                     ("cheminement", "Squelette sur scan", "")):
+            a = QAction(texte, self, checkable=True)
+            a.setToolTip(f"{texte} ({touche})" if touche and touche != "Escape" else texte)
+            if touche and touche != "Escape":
+                a.setShortcut(touche)
+            a.triggered.connect(lambda _, o=outil: self.activer(o))
+            g.addAction(a)
+            t.addAction(a)
+            self.boutons[outil] = a
+        t.addSeparator()
+        t.addWidget(QLabel(" Échelle de dessin "))
+        self.ech = QComboBox()
+        for e in rendu.ECHELLES[:13]:
+            self.ech.addItem(f"1:{rendu.nombre(e)}", float(e))
+        self.ech.setCurrentIndex(2)
+        self.ech.setToolTip("Taille des symboles et textes à l'écran. Choisir l'échelle prévue pour la planche.")
+        self.ech.currentIndexChanged.connect(lambda _: self.modele.choisir_echelle(self.ech.currentData()))
+        t.addWidget(self.ech)
+
+    # --- outils généraux ---
+    def proteger(self, f, *a):
+        """Une erreur d'une action s'affiche ; elle ne ferme pas le logiciel."""
+        try:
+            return f(*a)
+        except (ValueError, ErreurFichier, topodroid.ErreurImport, OSError) as e:
+            QMessageBox.warning(self, "SpéléoTopo", str(e))
+        except Exception:
+            self.erreur_inattendue(traceback.format_exc())
+
+    def erreur_inattendue(self, detail):
+        if sys.stderr:  # absent dans l'exécutable Windows sans console
+            sys.stderr.write(detail)
+        QMessageBox.critical(self, "Erreur inattendue",
+                             "Le projet reste ouvert. Détail à transmettre :\n\n" + detail[-1500:])
+
+    def coordonnees(self, s):
+        self.pos_texte.setText(s)
+
+    def demander_texte(self, defaut=""):
+        s, ok = QInputDialog.getMultiLineText(self, "Texte", "Texte :", defaut)
+        return s.strip() if ok else ""
+
+    def canevas(self):
+        return self.pile.currentWidget()
+
+    def activer(self, outil, type_=""):
+        if outil in self.listes:
+            l = self.listes[outil]
+            self.palette_.setCurrentWidget(l)
+            if not type_:
+                it = l.currentItem() or l.item(0)
+                type_ = it.data(Qt.UserRole)
+                l.setCurrentItem(it)
+        if outil in ("ligne", "aire", "point", "cheminement") and self.canevas() is self.feuille:
+            self.montrer_modele(self.modele.cadre)
+        if outil == "cheminement" and self.modele.cadre != PLAN:
+            self.montrer_modele(PLAN)
+        self.boutons[outil].setChecked(True)
+        self.canevas().choisir_outil(outil, type_)
+        self.canevas().setFocus()
+
+    def montrer_modele(self, cadre):
+        self.pile.setCurrentWidget(self.modele)
+        self.modele.choisir_cadre(cadre)
+
+    def montrer_planche(self, id_):
+        self.pile.setCurrentWidget(self.feuille)
+        self.feuille.montrer(id_)
+        self.activer("selection")
+
+    def cadrer(self):
+        self.canevas().ajuster()
+
+    def _afficher(self, champ, v):
+        self.modele.affichage = replace(self.modele.affichage, **{champ: v})
+        self.modele.update()
+
+    def actualiser(self):
+        p = self.projet
+        if self.canevas() is self.feuille and not self.feuille.planche():
+            self.pile.setCurrentWidget(self.modele)
+        r = p.reseau
+        nom = os.path.basename(p.chemin) if p.chemin else "sans nom"
+        self.setWindowTitle(f"{'• ' if p.modifie else ''}{p.infos.titre} ({nom}) - SpéléoTopo")
+        a = self.arbre
+        fermes = {a.topLevelItem(i).text(0).split(" (")[0] for i in range(a.topLevelItemCount())
+                  if not a.topLevelItem(i).isExpanded()}
+        a.clear()
+
+        def groupe(titre, lignes):
+            g = QTreeWidgetItem([f"{titre} ({len(lignes)})"])
+            a.addTopLevelItem(g)
+            for texte, donnees in lignes:
+                it = QTreeWidgetItem([texte])
+                it.setData(0, Qt.UserRole, donnees)
+                g.addChild(it)
+            g.setExpanded(titre not in fermes)
+        groupe("Espaces de dessin", [(NOMS_CADRES.get(c, c.capitalize()), ("cadre", c)) for c in p.cadres()])
+        groupe("Relevés", [(f"{x.nom}  [{x.origine}]", ("releve", x.nom)) for x in p.releves])
+        groupe("Scans", [(x.nom + ("" if x.visible else "  (masqué)"), ("scan", x.id)) for x in p.scans])
+        groupe("Planches", [(f"{i + 1}. {x.nom}  [{x.format}]", ("planche", x.id)) for i, x in enumerate(p.planches)])
+        self.coordonnees("")
+        if r.pos:
+            self.pos_texte.setText(f"Développement {r.developpement:.0f} m, dénivelé {r.denivele:.0f} m")
+        if isinstance(self.selection, (Vue, Element)):
+            self.montrer_proprietes(self.canevas().objet() if self.canevas() is self.feuille
+                                    else self.modele.element_choisi())
+        elif not isinstance(self.selection, (Planche, Scan)):
+            self.montrer_proprietes(None)
+        self.modele.update()
+        self.feuille.update()
+
+    # --- arbre ---
+    def _clic_arbre(self, it, _=0):
+        d = it.data(0, Qt.UserRole)
+        if not d:
+            return
+        if d[0] == "cadre":
+            self.montrer_modele(d[1])
+        elif d[0] == "planche":
+            self.montrer_planche(d[1])
+            self.montrer_proprietes(self.feuille.planche())
+        elif d[0] == "scan":
+            s = next(s for s in self.projet.scans if s.id == d[1])
+            self.montrer_modele(s.cadre)
+            self.montrer_proprietes(s)
+
+    def _double_clic_arbre(self, it, _=0):
+        d = it.data(0, Qt.UserRole)
+        if d and d[0] == "releve":
+            self.proteger(self.editer_releve, d[1])
+
+    def _menu_arbre(self, pos):
+        it = self.arbre.itemAt(pos)
+        d = it.data(0, Qt.UserRole) if it else None
+        if not d or d[0] == "cadre":
+            return
+        m = QMenu(self)
+        if d[0] == "releve":
+            m.addAction("Modifier les visées…", lambda: self.proteger(self.editer_releve, d[1]))
+        m.addAction("Supprimer", lambda: self.proteger(self.supprimer_objet, d))
+        m.exec(self.arbre.viewport().mapToGlobal(pos))
+
+    def supprimer_objet(self, d):
+        p = self.projet
+        if d[0] == "releve":
+            n = sum(e.releve == d[1] for e in p.elements)
+            if QMessageBox.question(self, "Supprimer", f"Supprimer le relevé {d[1]} et ses {n} éléments de dessin ?"
+                                    ) != QMessageBox.Yes:
+                return
+        p.memoriser()
+        if d[0] == "releve":
+            p.supprimer_releve(d[1])
+        else:
+            p.remplacer(d[0] + "s", d[1], None)
+        self.selection = None
+        self.actualiser()
+
+    # --- propriétés ---
+    def montrer_proprietes(self, objet):
+        self.selection = objet
+        w = QWidget()
+        f = QFormLayout(w)
+        if objet is None:
+            i = self.projet.infos
+            f.addRow(QLabel(f"<b>{i.titre}</b>"))
+            b = QPushButton("Informations du projet…")
+            b.clicked.connect(lambda: self.proteger(self.editer_infos))
+            f.addRow(b)
+        elif isinstance(objet, Element):
+            f.addRow(QLabel(f"<b>{ {'ligne': 'Ligne', 'aire': 'Remplissage', 'point': 'Symbole', 'texte': 'Texte', 'fleche': 'Annotation', 'cote': 'Cote'}[objet.genre]}</b>"))
+            if objet.genre in TABLES:
+                self._choix(f, "Type", "type", {k: v[0] for k, v in TABLES[objet.genre].items()}, objet)
+            if objet.genre in ("point", "texte", "fleche", "cote"):
+                self._saisie(f, "Texte", "texte", objet)
+                self._nombre(f, "Taille", "taille", objet, .2, 10)
+            if objet.genre in ("point", "texte"):
+                self._nombre(f, "Orientation", "angle", objet, -360, 360, "°")
+            if objet.genre == "ligne":
+                self._case(f, "Inverser le côté ou le sens", "inverse", objet)
+                self._case(f, "Ligne fermée", "ferme", objet)
+            if objet.genre in ("ligne", "aire"):
+                self._case(f, "Courbe lissée", "lisse", objet)
+            if objet.cadre != "feuille":
+                self._choix(f, "Suit le relevé", "releve",
+                            {"": "(le plus proche)"} | {r.nom: r.nom for r in self.projet.releves}, objet)
+        elif isinstance(objet, Vue):
+            f.addRow(QLabel("<b>Vue</b>"))
+            self._saisie(f, "Titre", "titre", objet)
+            e = QLineEdit(f"1:{rendu.nombre(objet.echelle)}")
+            e.editingFinished.connect(lambda: self.proteger(
+                lambda: self._modifier("echelle", dlg.lire_echelle(e.text()) or self.selection.echelle)))
+            f.addRow("Échelle", e)
+            if objet.cadre == "projection":
+                self._nombre(f, "Direction du regard", "azimut", objet, 0, 360, "°")
+            for nom, c in (("Squelette", "squelette"), ("Stations", "stations"), ("Dessin", "dessin"),
+                           ("Annotations", "textes"), ("Scans", "scans"), ("Grille", "grille")):
+                self._case(f, nom, c, objet)
+        elif isinstance(objet, Planche):
+            f.addRow(QLabel("<b>Planche</b>"))
+            self._saisie(f, "Nom", "nom", objet)
+            self._choix(f, "Format", "format", {k: k for k in rendu.FORMATS}, objet)
+            self._case(f, "Paysage", "paysage", objet)
+            self._case(f, "Légende", "legende", objet)
+        elif isinstance(objet, Scan):
+            f.addRow(QLabel("<b>Scan</b>"))
+            self._saisie(f, "Nom", "nom", objet)
+            self._nombre(f, "Opacité", "opacite", objet, .05, 1)
+            self._case(f, "Visible", "visible", objet)
+            for t, g in (("Caler par la barre d'échelle…", self.caler_echelle),
+                         ("Caler sur des points connus…", self.caler_points)):
+                b = QPushButton(t)
+                b.clicked.connect(lambda _, g=g: self.proteger(g))
+                f.addRow(b)
+        ancien = self.props.widget()
+        self.props.setWidget(w)
+        if ancien:
+            ancien.deleteLater()
+
+    def _modifier(self, champ, valeur):
+        o = self.selection
+        if o is None or getattr(o, champ) == valeur:
+            return
+        self.projet.memoriser()
+        n = replace(o, **{champ: valeur})
+        if isinstance(o, Planche):
+            self.projet.remplacer("planches", o.id, n)
+        elif isinstance(o, Scan):
+            self.projet.remplacer("scans", o.id, n)
+        elif isinstance(o, Vue) or o.cadre == "feuille":
+            self.feuille.remplacer(o.id, n)
+        else:
+            self.projet.remplacer("elements", o.id, n)
+        self.selection = n
+        # différé : reconstruire le panneau pendant le signal détruirait le champ émetteur
+        QTimer.singleShot(0, self.actualiser)
+
+    def _saisie(self, f, nom, champ, o):
+        e = QLineEdit(getattr(o, champ).replace("\n", "\\n"))
+        e.editingFinished.connect(lambda: self._modifier(champ, e.text().replace("\\n", "\n")))
+        f.addRow(nom, e)
+
+    def _case(self, f, nom, champ, o):
+        c = QCheckBox(nom)
+        c.setChecked(getattr(o, champ))
+        c.toggled.connect(lambda v: self._modifier(champ, v))
+        f.addRow(c)
+
+    def _nombre(self, f, nom, champ, o, a, b, suffixe=""):
+        s = dlg.nombre_champ(getattr(o, champ), a, b, 2, suffixe)
+        s.editingFinished.connect(lambda: self._modifier(champ, s.value()))
+        f.addRow(nom, s)
+
+    def _choix(self, f, nom, champ, options, o):
+        c = QComboBox()
+        for k, v in options.items():
+            c.addItem(v, k)
+        c.setCurrentIndex(max(0, c.findData(getattr(o, champ))))
+        c.activated.connect(lambda _: self._modifier(champ, c.currentData()))
+        f.addRow(nom, c)
+
+    # --- fichier ---
+    def _abandon_permis(self) -> bool:
+        if not self.projet.modifie:
+            return True
+        b = QMessageBox(QMessageBox.Question, "SpéléoTopo", "Enregistrer les modifications ?",
+                        QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, self)
+        for s, t in ((QMessageBox.Save, "Enregistrer"), (QMessageBox.Discard, "Ne pas enregistrer"),
+                     (QMessageBox.Cancel, "Annuler")):
+            b.button(s).setText(t)
+        r = b.exec()
+        if r == QMessageBox.Save:
+            self.proteger(self.enregistrer)
+            return not self.projet.modifie
+        return r == QMessageBox.Discard
+
+    def _installer(self, projet):
+        self.projet, self.selection = projet, None
+        for c in (self.modele, self.feuille):
+            c.cache = rendu.Cache()
+            c.choisi = None
+        self.modele.points, self.modele.original = [], None
+        self.modele.cadre = PLAN
+        self.pile.setCurrentWidget(self.modele)
+        self.actualiser()
+        self.modele.ajuster()
+
+    def nouveau(self):
+        if self._abandon_permis():
+            self._installer(Projet())
+
+    def ouvrir(self, chemin=""):
+        if not self._abandon_permis():
+            return
+        chemin = chemin or QFileDialog.getOpenFileName(self, "Ouvrir", "", FILTRE)[0]
+        if chemin:
+            self._installer(Projet.ouvrir(chemin))
+            s = chemin + ".secours"
+            if os.path.exists(s) and os.path.getmtime(s) > os.path.getmtime(chemin):
+                self.statusBar().showMessage(f"Une copie de secours plus récente existe : {s}")
+
+    def enregistrer(self):
+        if not self.projet.chemin:
+            return self.enregistrer_sous()
+        self.projet.enregistrer(self.projet.chemin)
+        if os.path.exists(self.projet.chemin + ".secours"):
+            os.unlink(self.projet.chemin + ".secours")
+        self.actualiser()
+        self.statusBar().showMessage("Enregistré.", 4000)
+
+    def enregistrer_sous(self):
+        c = QFileDialog.getSaveFileName(self, "Enregistrer", self.projet.infos.titre + ".speleo", FILTRE)[0]
+        if c:
+            self.projet.enregistrer(c if c.endswith(".speleo") else c + ".speleo")
+            self.actualiser()
+
+    def _copie_secours(self):
+        if self.projet.modifie and self.projet.chemin:
+            try:
+                self.projet.enregistrer(self.projet.chemin + ".secours", copie=True)
+            except OSError as e:
+                self.statusBar().showMessage(f"Copie de secours impossible : {e}")
+
+    def closeEvent(self, ev):
+        ev.accept() if self._abandon_permis() else ev.ignore()
+
+    def _historique(self, f, vide):
+        for c in (self.modele, self.feuille):
+            c.abandonner()
+        if not f():
+            self.statusBar().showMessage(vide, 3000)
+        self.selection = None
+        self.actualiser()
+
+    def annuler(self):
+        self._historique(self.projet.annuler, "Rien à annuler.")
+
+    def refaire(self):
+        self._historique(self.projet.refaire, "Rien à refaire.")
+
+    def editer_infos(self):
+        d = dlg.Dialogue(self, "Informations du projet", "Ces textes remplissent le cartouche de chaque planche.")
+        champs = {}
+        for c, n in (("titre", "Nom de la cavité"), ("lieu", "Lieu"), ("equipe", "Topographes"),
+                     ("dessin", "Dessin"), ("dates", "Date"), ("societe", "Société"), ("notes", "Notes")):
+            champs[c] = QLineEdit(getattr(self.projet.infos, c))
+            d.form.addRow(n, champs[c])
+        d.resize(520, 300)
+        if d.ok():
+            self.projet.memoriser()
+            self.projet.infos = Infos(**{c: w.text().strip() for c, w in champs.items()})
+            self.actualiser()
+
+    # --- imports ---
+    def importer_topodroid(self, chemin=""):
+        self._importer(topodroid.importer, chemin, "Archive TopoDroid (*.zip)")
+
+    def importer_therion(self, chemin=""):
+        self._importer(therion.importer, chemin, "Therion (*.th)")
+
+    def _importer(self, lecteur, chemin, filtre):
+        chemin = chemin or QFileDialog.getOpenFileName(self, "Importer", "", filtre)[0]
+        if not chemin:
+            return
+        p = self.projet
+        r = lecteur(chemin, p.nom_libre)
+        premier = not p.releves
+        p.memoriser()
+        p.ajouter_releve(r.releve, r.elements, r.reperes)
+        if premier and p.infos.titre == Infos.titre:
+            p.infos = replace(p.infos, titre=r.releve.nom, equipe=r.releve.equipe, dates=r.releve.date)
+        self.actualiser()
+        self.montrer_modele(PLAN)
+        self.modele.ajuster()
+        legs = sum(bool(v.a) for v in r.releve.visees)
+        self.informer("Import terminé", [f"{legs} visées et {len(r.elements)} éléments de dessin importés."]
+                      + r.messages)
+        if not premier:
+            self.raccorder(r.releve.nom)
+
+    def informer(self, titre, lignes):
+        QMessageBox.information(self, titre, "\n".join(lignes))
+
+    def raccorder(self, nouveau=""):
+        if len(self.projet.releves) < 2:
+            raise ValueError("Il faut au moins deux relevés.")
+        d = dlg.DialogueRaccord(self, self.projet, nouveau)
+        if d.ok():
+            a, b = d.valeurs()
+            self.projet.memoriser()
+            self.projet.raccorder(a, b)
+            self.actualiser()
+            self.modele.ajuster()
+            self.statusBar().showMessage("Raccordé. " + dlg.resume_boucles(self.projet.reseau))
+
+    def editer_releve(self, nom=""):
+        rs = self.projet.releves
+        if not rs:
+            raise ValueError("Aucun relevé dans le projet.")
+        if not nom:
+            nom, ok = QInputDialog.getItem(self, "Relevé", "Relevé à modifier :", [r.nom for r in rs], 0, False)
+            if not ok:
+                return
+        i = next(i for i, r in enumerate(rs) if r.nom == nom)
+        d = dlg.DialogueReleve(self, rs[i])
+        if d.ok():
+            n = d.valeurs()
+            self.projet.memoriser()
+            self.projet.releves[i] = n
+            self.projet.recalculer()
+            self.actualiser()
+
+    def etat_reseau(self):
+        r = self.projet.reseau
+        self.informer("État du réseau", [f"Stations : {len(r.pos)}", f"Développement : {r.developpement:.1f} m",
+                                         f"Dénivelé : {r.denivele:.1f} m", dlg.resume_boucles(r)] + r.alertes)
+
+    # --- scans ---
+    def importer_scan(self, chemin=""):
+        chemin = chemin or QFileDialog.getOpenFileName(
+            self, "Importer un scan", "", "Images et PDF (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp *.pdf)")[0]
+        if not chemin:
+            return
+        im, ext = QImage(), os.path.splitext(chemin)[1].lower()
+        if ext == ".pdf":
+            from PySide6.QtPdf import QPdfDocument
+            doc = QPdfDocument()
+            if doc.load(chemin) != QPdfDocument.Error.None_:
+                raise ValueError("PDF illisible ou protégé.")
+            page = 0
+            if doc.pageCount() > 1:
+                n, ok = QInputDialog.getInt(self, "PDF", "Page à importer :", 1, 1, doc.pageCount())
+                if not ok:
+                    return
+                page = n - 1
+            t = doc.pagePointSize(page)
+            k = min(200 / 72, 12000 / max(t.width(), t.height(), 1))
+            brut = doc.render(page, (t * k).toSize())
+            im = QImage(brut.size(), QImage.Format_RGB32)
+            im.fill(Qt.white)
+            qp = QPainter(im)
+            qp.drawImage(0, 0, brut)
+            qp.end()
+        else:
+            im.load(chemin)
+        if im.isNull():
+            raise ValueError("Cette image ne peut pas être lue.")
+        if ext in (".png", ".jpg", ".jpeg"):
+            with open(chemin, "rb") as f:
+                donnees = f.read()
+        else:  # les autres formats ne sont pas lisibles partout
+            ext, tampon = ".png", QByteArray()
+            b = QBuffer(tampon)
+            b.open(QIODevice.WriteOnly)
+            im.save(b, "PNG")
+            donnees = bytes(tampon)
+        cadre = self.modele.cadre
+        id_ = nouvel_id()
+        self.projet.memoriser()
+        self.projet.images[id_ + ext] = donnees
+        x, y = self.modele.centre
+        k = 100 / im.width()  # provisoire : 100 m de large, jusqu'au calage
+        s = Scan(id_, os.path.basename(chemin), id_ + ext, (k, 0.0, x - 50, y + k * im.height() / 2), cadre)
+        self.projet.scans.append(s)
+        self.montrer_modele(cadre)
+        self.actualiser()
+        self.modele.ajuster()
+        self.montrer_proprietes(s)
+        self.statusBar().showMessage("Scan importé. Il faut maintenant le caler (panneau Propriétés ou menu Scan).")
+
+    def scan_actif(self) -> Scan:
+        if isinstance(self.selection, Scan):
+            return self.selection
+        ss = [s for s in self.projet.scans if s.cadre == self.modele.cadre and s.visible]
+        if len(ss) != 1:
+            raise ValueError("Choisir d'abord le scan dans l'arbre." if ss else "Aucun scan visible ici.")
+        return ss[0]
+
+    def caler_echelle(self):
+        s = self.scan_actif()
+        d = dlg.DialogueEchelleScan(self)
+        if d.ok():
+            self._caler(s, ("echelle", d.lon.value()), 4 if d.nord.isChecked() else 2,
+                        "Cliquer les deux bouts de la barre d'échelle"
+                        + (", puis le pied et la pointe du nord." if d.nord.isChecked() else "."))
+
+    def caler_points(self):
+        s = self.scan_actif()
+        n, ok = QInputDialog.getInt(self, "Calage", "Nombre de points connus à cliquer :", 3, 2, 20)
+        if ok:
+            self._caler(s, ("points",), n, f"Cliquer les {n} points connus (molette pour zoomer).")
+
+    def _caler(self, scan, methode, n, aide):
+        self.montrer_modele(scan.cadre)
+        self._calage = (scan, methode)
+        self.modele.choisir_outil("points_scan", nb_points=n)
+        self.statusBar().showMessage(aide)
+
+    def fin_points_scan(self, points):
+        self.proteger(self._finir_calage, points)
+        self.activer("selection")
+
+    def _finir_calage(self, points):
+        scan, methode = self._calage
+        px = [op.monde_vers_pixel(scan, p) for p in points]
+        ecart = None
+        if methode[0] == "echelle":
+            t = op.caler_par_echelle(px[0], px[1], methode[1], px[2:4] or None, origine_monde=points[0])
+        else:
+            d = dlg.DialogueCoordonnees(self, self.projet, len(px), scan.cadre)
+            if not d.ok():
+                return
+            t, ecart = op.caler_par_points(px, d.valeurs())
+        self.projet.memoriser()
+        n = replace(scan, transfo=t)
+        self.projet.remplacer("scans", scan.id, n)
+        self.selection = n
+        self.actualiser()
+        self.montrer_proprietes(n)
+        self.modele.ajuster()
+        if ecart is not None:
+            self.informer("Calage", [f"Scan calé. Écart maximal sur les points : {ecart:.2f} m."])
+
+    def fin_cheminement(self, points, depart, arrivee):
+        self.proteger(self._finir_cheminement, points, depart, arrivee)
+
+    def _finir_cheminement(self, points, depart, arrivee):
+        pos = self.projet.reseau.pos
+        fixes = {i: pos[k][2] for i, k in ((0, depart), (len(points) - 1, arrivee)) if k}
+        d = dlg.DialogueAltitudes(self, len(points), fixes)
+        if not d.ok():
+            return
+        z, nom = d.valeurs()
+        scans = [s for s in self.projet.scans if s.cadre == PLAN and s.visible]
+        self.projet.memoriser()
+        op.ajouter_cheminement(self.projet, points, z, nom, depart, arrivee, scans[0].id if len(scans) == 1 else "")
+        self.actualiser()
+
+    # --- planches ---
+    def nouvelle_planche(self, cadre):
+        if not self.projet.reseau.pos:
+            raise ValueError("Il faut d'abord un squelette : importer un relevé, ou le tracer sur un scan.")
+        d = dlg.DialoguePlanche(self, "Nouvelle vue d'ensemble",
+                                "Squelette fil de fer de toute la cavité. En automatique : A3, à la plus "
+                                "grande échelle qui tient dans la feuille.", demander_nom=False)
+        az = dlg.nombre_champ(0, 0, 360, 0, "°")
+        if cadre == "projection":
+            d.form.addRow("Direction du regard", az)
+        if d.ok():
+            _, f, e = d.valeurs()
+            self._ajouter_planche(op.planche_squelette(self.projet, f, e, cadre, az.value()))
+
+    def _ajouter_planche(self, pl):
+        self.projet.memoriser()
+        self.projet.planches.append(pl)
+        self.montrer_planche(pl.id)
+        self.actualiser()
+        self.montrer_proprietes(pl)
+
+    def detail_depuis_modele(self, zone):
+        self.creer_detail(op.parent_par_defaut(self.projet, self.modele.cadre, zone), zone, self.modele.cadre)
+
+    def creer_detail(self, parent, zone, cadre=None):
+        self.proteger(self._creer_detail, parent, zone, cadre)
+
+    def _creer_detail(self, parent, zone, cadre):
+        cadre = cadre or next(v.cadre for _, v in self.projet.toutes_vues() if v.id == parent)
+        d = dlg.DialoguePlanche(self, "Nouveau détail",
+                                f"Zone de {zone[2] - zone[0]:.0f} × {zone[3] - zone[1]:.0f} m. Elle sera dessinée sur "
+                                "une nouvelle feuille et repérée sur la vue d'ensemble. Laisser le format en "
+                                "automatique et choisir l'échelle donne le plus petit format possible.",
+                                f"Zone {len(self.projet.planches) + 1}")
+        if d.ok():
+            nom, f, e = d.valeurs()
+            self._ajouter_planche(op.planche_detail(self.projet, cadre, zone, nom or "Détail", parent, f, e))
+
+    def deplacer_planche(self, sens):
+        ps = self.projet.planches
+        i = next((i for i, p in enumerate(ps) if p.id == self.feuille.id), None)
+        if i is None or self.canevas() is not self.feuille:
+            raise ValueError("Ouvrir d'abord la planche à déplacer.")
+        j = i + sens
+        if 0 <= j < len(ps):
+            self.projet.memoriser()
+            self.projet.planches[i], self.projet.planches[j] = ps[j], ps[i]
+            self.actualiser()
+
+    def exporter_pdf(self, chemin=""):
+        if not self.projet.planches:
+            raise ValueError("Créer d'abord une planche (menu Planches).")
+        chemin = chemin or QFileDialog.getSaveFileName(self, "Exporter le PDF", self.projet.infos.titre + ".pdf",
+                                                       "PDF (*.pdf)")[0]
+        if chemin:
+            rendu.exporter_pdf(self.projet, chemin if chemin.lower().endswith(".pdf") else chemin + ".pdf")
+            self.statusBar().showMessage(f"PDF exporté : {chemin}")
+
+
+def autotest() -> int:
+    """Contrôle de l'exécutable fabriqué : dessin, sauvegarde et PDF."""
+    import tempfile
+
+    from ..modele import Releve, Visee
+    f = Fenetre()
+    f.projet.ajouter_releve(Releve("test", (Visee("0", "1", 10, 45, -10), Visee("1", "2", 8, 90, 0))))
+    f.projet.planches.append(op.planche_squelette(f.projet))
+    f.projet.planches.append(op.planche_detail(f.projet, PLAN, (0, 0, 10, 10), "Détail",
+                                               f.projet.planches[0].vues[0].id))
+    f.actualiser()
+    f.grab()
+    with tempfile.TemporaryDirectory() as d:
+        f.projet.enregistrer(os.path.join(d, "t.speleo"))
+        Projet.ouvrir(os.path.join(d, "t.speleo"))
+        pdf = os.path.join(d, "t.pdf")
+        rendu.exporter_pdf(f.projet, pdf)
+        from PySide6.QtPdf import QPdfDocument
+        doc = QPdfDocument()
+        bon = doc.load(pdf) == QPdfDocument.Error.None_ and doc.pageCount() == 2
+        doc.close()
+    return 0 if bon else 1
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("SpéléoTopo")
+    if "--autotest" in sys.argv:
+        sys.exit(autotest())
+    f = Fenetre()
+    sys.excepthook = lambda *e: f.erreur_inattendue("".join(traceback.format_exception(*e)))
+    f.show()
+    if len(sys.argv) > 1 and sys.argv[1].endswith(".speleo"):
+        f.proteger(f.ouvrir, sys.argv[1])
+    sys.exit(app.exec())

@@ -1,0 +1,358 @@
+"""Modèle de données du projet.
+
+Tous les objets sont immuables (frozen) : modifier = remplacer. Un instantané
+pour « Annuler » n'est donc qu'une copie de listes, même sur 30 km de galeries.
+
+Repères : plan = (est, nord) en mètres ; coupe = (distance développée, altitude).
+Une station est désignée par la clé « relevé:nom ».
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import uuid
+import zipfile
+from dataclasses import asdict, dataclass, fields, replace
+
+from . import reseau
+
+VERSION_FICHIER = 1
+PLAN, COUPE = "plan", "coupe"
+
+
+def nouvel_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def cle(releve: str, station: str) -> str:
+    return f"{releve}:{station}"
+
+
+@dataclass(frozen=True)
+class Visee:
+    de: str
+    a: str  # vide = visée rayonnante (habillage)
+    longueur: float
+    azimut: float
+    pente: float
+    extension: float = 1.0  # coupe développée : +1 droite, -1 gauche, 0 vertical
+    surface: bool = False
+    doublon: bool = False
+    commentaire: str = ""
+
+
+@dataclass(frozen=True)
+class Releve:
+    nom: str
+    visees: tuple = ()
+    date: str = ""
+    equipe: str = ""
+    declinaison: float = 0.0
+    origine: str = "manuel"
+    commentaire: str = ""
+
+
+@dataclass(frozen=True)
+class Lien:
+    """Deux noms pour la même station physique : c'est le raccord entre relevés."""
+    a: str
+    b: str
+
+
+@dataclass(frozen=True)
+class Fixe:
+    station: str
+    x: float
+    y: float
+    z: float = 0.0
+    provisoire: bool = False  # ignoré dès que le relevé est raccordé à un autre
+
+
+@dataclass(frozen=True)
+class Element:
+    id: str
+    genre: str  # ligne, aire, point, texte, fleche, cote
+    type: str
+    points: tuple  # ((x, y), ...)
+    cadre: str = PLAN
+    releve: str = ""
+    texte: str = ""
+    angle: float = 0.0  # degrés, sens horaire depuis le haut
+    taille: float = 1.0
+    ferme: bool = False
+    inverse: bool = False
+    lisse: bool = False
+
+
+@dataclass(frozen=True)
+class Scan:
+    """monde = A * (px - i*py) + B, avec A et B complexes."""
+    id: str
+    nom: str
+    image: str
+    transfo: tuple = (0.1, 0.0, 0.0, 0.0)  # Re A, Im A, Re B, Im B
+    cadre: str = PLAN
+    releve: str = ""
+    opacite: float = 0.5
+    visible: bool = True
+
+
+@dataclass(frozen=True)
+class Vue:
+    id: str
+    cadre: str
+    centre: tuple
+    echelle: float
+    pos: tuple  # mm, coin haut gauche
+    dim: tuple  # mm
+    titre: str = ""
+    parent: str = ""  # vue d'où ce détail est extrait
+    azimut: float = 0.0  # pour cadre « projection »
+    squelette: bool = True
+    stations: bool = False
+    dessin: bool = True
+    textes: bool = True
+    scans: bool = False
+    grille: bool = False
+
+
+@dataclass(frozen=True)
+class Planche:
+    id: str
+    nom: str
+    format: str = "A3"
+    paysage: bool = True
+    vues: tuple = ()
+    annotations: tuple = ()  # Element, points en mm sur la feuille
+    legende: bool = True
+
+
+@dataclass(frozen=True)
+class Infos:
+    titre: str = "Nouvelle cavité"
+    lieu: str = ""
+    equipe: str = ""
+    dessin: str = ""
+    dates: str = ""
+    societe: str = ""
+    notes: str = ""
+
+
+LISTES = {"releves": Releve, "liens": Lien, "fixes": Fixe, "elements": Element,
+          "scans": Scan, "planches": Planche}
+
+
+def _depuis(classe, d: dict):
+    connus = {f.name for f in fields(classe)}
+    d = {k: v for k, v in d.items() if k in connus}
+    for k, v in d.items():
+        if isinstance(v, list):
+            d[k] = tuple(tuple(x) if isinstance(x, list) else x for x in v)
+    if classe is Releve:
+        d["visees"] = tuple(_depuis(Visee, v) for v in d.get("visees", ()))
+    if classe is Planche:
+        d["vues"] = tuple(_depuis(Vue, v) for v in d.get("vues", ()))
+        d["annotations"] = tuple(_depuis(Element, v) for v in d.get("annotations", ()))
+    return classe(**d)
+
+
+class ErreurFichier(Exception):
+    pass
+
+
+class Projet:
+    def __init__(self):
+        self.infos = Infos()
+        self.releves: list[Releve] = []
+        self.liens: list[Lien] = []
+        self.fixes: list[Fixe] = []
+        self.elements: list[Element] = []
+        self.scans: list[Scan] = []
+        self.planches: list[Planche] = []
+        self.images: dict[str, bytes] = {}
+        self.chemin = ""
+        self.modifie = False
+        self._annuler: list = []
+        self._refaire: list = []
+        self.reseau = reseau.calculer([], [], [])
+
+    # --- historique -------------------------------------------------------
+    def _etat(self):
+        return (self.infos, {n: list(getattr(self, n)) for n in LISTES}, self.reseau)
+
+    def _appliquer(self, etat):
+        self.infos = etat[0]
+        for n, v in etat[1].items():
+            setattr(self, n, list(v))
+        self.reseau = etat[2]
+        self.modifie = True
+
+    def memoriser(self):
+        """À appeler avant chaque modification."""
+        self._annuler.append(self._etat())
+        del self._annuler[:-200]
+        self._refaire.clear()
+        self.modifie = True
+
+    def annuler(self) -> bool:
+        if not self._annuler:
+            return False
+        self._refaire.append(self._etat())
+        self._appliquer(self._annuler.pop())
+        return True
+
+    def refaire(self) -> bool:
+        if not self._refaire:
+            return False
+        self._annuler.append(self._etat())
+        self._appliquer(self._refaire.pop())
+        return True
+
+    # --- accès ------------------------------------------------------------
+    def position(self, station: str, cadre: str = PLAN):
+        return self.reseau.positions(cadre).get(station)
+
+    def cadres(self) -> list[str]:
+        """Plan, coupe, puis les sections rencontrées."""
+        autres = sorted({e.cadre for e in self.elements} | {s.cadre for s in self.scans})
+        return [PLAN, COUPE] + [c for c in autres if c not in (PLAN, COUPE)]
+
+    def nom_libre(self, nom: str) -> str:
+        nom = nom.replace(":", "_").strip() or "releve"
+        pris = {r.nom for r in self.releves}
+        base, n = nom, 2
+        while nom in pris:
+            nom, n = f"{base} ({n})", n + 1
+        return nom
+
+    def remplacer(self, liste: str, ancien_id: str, nouveau):
+        contenu = getattr(self, liste)
+        for i, o in enumerate(contenu):
+            if o.id == ancien_id:
+                if nouveau is None:
+                    del contenu[i]
+                else:
+                    contenu[i] = nouveau
+                return
+
+    def toutes_vues(self):
+        return [(p, v) for p in self.planches for v in p.vues]
+
+    def reperes_details(self) -> dict[str, str]:
+        """Lettre (A, B, ... Z, AA...) de chaque vue de détail."""
+        reperes = {}
+        existantes = {v.id for _, v in self.toutes_vues()}
+        for _, v in self.toutes_vues():
+            if v.parent in existantes:
+                n, lettre = len(reperes), ""
+                while True:
+                    lettre = chr(65 + n % 26) + lettre
+                    n = n // 26 - 1
+                    if n < 0:
+                        break
+                reperes[v.id] = lettre
+        return reperes
+
+    # --- topographie --------------------------------------------------------
+    def recalculer(self):
+        """Recalcule le réseau ; dessins et scans suivent leurs stations."""
+        avant = self.reseau
+        self.reseau = reseau.calculer(self.releves, self.liens, self.fixes)
+        for cadre in (PLAN, COUPE):
+            a, b = avant.positions(cadre), self.reseau.positions(cadre)
+            if all(a[k] == b[k] for k in a.keys() & b.keys()):
+                continue
+            self._suivre(cadre, a, b, range(len(self.elements)))
+            for i, s in enumerate(self.scans):
+                if s.cadre == cadre and s.releve:
+                    self.scans[i] = replace(s, transfo=reseau.transfo_scan(
+                        s.transfo, *reseau.paires(a, b, s.releve)))
+
+    def _suivre(self, cadre, avant, apres, indices):
+        groupes: dict[str, list[int]] = {}
+        for i in indices:
+            if self.elements[i].cadre == cadre:
+                groupes.setdefault(self.elements[i].releve, []).append(i)
+        for nom, idx in groupes.items():
+            p, q = reseau.paires(avant, apres, nom)
+            pts = [pt for i in idx for pt in self.elements[i].points]
+            nouveaux = reseau.deformer(pts, p, q)
+            k = 0
+            for i in idx:
+                n = len(self.elements[i].points)
+                self.elements[i] = replace(self.elements[i], points=tuple(nouveaux[k:k + n]))
+                k += n
+
+    def ajouter_releve(self, releve: Releve, elements=(), reperes=None, lien: Lien | None = None,
+                       fixe: Fixe | None = None):
+        """Ajoute un relevé et son dessin.
+
+        `reperes` donne, par cadre, la position des stations dans le repère
+        d'origine du croquis : {cadre: {clé: (x, y)}}. Le croquis est recalé
+        sur la position définitive de ces stations.
+        """
+        self.releves.append(releve)
+        if lien:
+            self.liens.append(lien)
+        if fixe:
+            self.fixes.append(fixe)
+        self.recalculer()
+        debut = len(self.elements)
+        self.elements.extend(elements)
+        for cadre, avant in (reperes or {}).items():
+            self._suivre(cadre, avant, self.reseau.positions(cadre),
+                         range(debut, len(self.elements)))
+
+    def raccorder(self, a: str, b: str):
+        self.liens.append(Lien(a, b))
+        self.recalculer()
+
+    def supprimer_releve(self, nom: str):
+        prefixe = nom + ":"
+        self.releves = [r for r in self.releves if r.nom != nom]
+        self.elements = [e for e in self.elements if e.releve != nom]
+        self.liens = [l for l in self.liens
+                      if not (l.a.startswith(prefixe) or l.b.startswith(prefixe))]
+        self.fixes = [f for f in self.fixes if not f.station.startswith(prefixe)]
+        self.recalculer()
+
+    # --- fichier ------------------------------------------------------------
+    def enregistrer(self, chemin: str, copie: bool = False):
+        d = {"format": "speleotopo", "version": VERSION_FICHIER, "infos": asdict(self.infos)}
+        for n in LISTES:
+            d[n] = [asdict(o) for o in getattr(self, n)]
+        utiles = {s.image for s in self.scans}
+        # Écriture à côté puis remplacement : une panne ne détruit pas l'ancien fichier.
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(chemin)), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("projet.json", json.dumps(d, ensure_ascii=False))
+                for nom in utiles:
+                    z.writestr("images/" + nom, self.images[nom], zipfile.ZIP_STORED)
+            os.replace(tmp, chemin)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        if not copie:
+            self.chemin, self.modifie = chemin, False
+
+    @classmethod
+    def ouvrir(cls, chemin: str) -> "Projet":
+        try:
+            with zipfile.ZipFile(chemin) as z:
+                d = json.loads(z.read("projet.json"))
+                images = {n[7:]: z.read(n) for n in z.namelist() if n.startswith("images/")}
+        except (zipfile.BadZipFile, KeyError, ValueError) as e:
+            raise ErreurFichier("Ce fichier n'est pas un projet SpéléoTopo lisible.") from e
+        if d.get("version", 0) > VERSION_FICHIER:
+            raise ErreurFichier("Ce projet vient d'une version plus récente du logiciel.")
+        p = cls()
+        p.infos = _depuis(Infos, d.get("infos", {}))
+        for n, c in LISTES.items():
+            setattr(p, n, [_depuis(c, o) for o in d.get(n, [])])
+        p.images = images
+        p.reseau = reseau.calculer(p.releves, p.liens, p.fixes)
+        p.chemin = chemin
+        return p
