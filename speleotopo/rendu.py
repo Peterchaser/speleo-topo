@@ -129,6 +129,7 @@ class Peintre:
     def __init__(self, qp: QPainter, mini=0.0, topodroid=False):
         self.qp, self.mini, self.topodroid = qp, mini, topodroid
         self.force = None
+        self.styles = {}
         self.finesse = 1.0  # traits amincis aux petites échelles
 
     def couleur(self, c):
@@ -220,12 +221,18 @@ def _points_sur(pts, pas, ferme=False):
         reste -= d
 
 
+def epaisseur_ligne(e: Element, styles, k=0.0) -> float:
+    """mm sur le papier : réglage de la ligne, puis de son type, puis épaisseur
+    relevée sur le plan d'origine. 0 : épaisseur ordinaire du type."""
+    return e.epaisseur or styles.get(e.type, 0.0) or (min(max(e.trait * k, .09), 2.0) if e.trait and k else 0.0)
+
+
 def _ligne(pt: Peintre, e: Element, path, mm, k=0.0):
     """`k` : mm par mètre, pour les traits dont l'épaisseur vient d'un plan."""
     _, couleur, ep, style, ornement = LIGNES.get(e.type, LIGNES["autre"])
     couleur = e.couleur or couleur
-    if e.trait and k:
-        ep = min(max(e.trait * k, .09), 2.0) / pt.finesse
+    ep = epaisseur_ligne(e, pt.styles, k) or ep * pt.finesse
+    ep /= pt.finesse
     pt.tracer(path, couleur, ep, style)
     if not ornement:
         return
@@ -409,7 +416,7 @@ class Cache:
 def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRectF, cache: Cache,
                      planche=False):
     """`clip` : rectangle visible, en mm."""
-    qp = pt.qp
+    qp, pt.styles = pt.qp, projet.styles
     a, b = rep.monde((clip.left(), clip.bottom())), rep.monde((clip.right(), clip.top()))
     marge = 8 / rep.k
     visible = QRectF(a[0] - marge, a[1] - marge, b[0] - a[0] + 2 * marge, b[1] - a[1] + 2 * marge)

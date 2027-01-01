@@ -74,6 +74,7 @@ Avec l'outil *Sélection*, dans le plan comme sur une planche :
 | Rond du haut | tourner (Maj : par pas de 15°) |
 | Double-clic | modifier un texte, ou entrer dans un groupe |
 | Ligne sélectionnée | cliquer un point (Ctrl : ajouter) ou tracer un rectangle autour de plusieurs ; Suppr les retire, clic droit : couper la ligne, ajouter un point |
+| Épaisseur | sous la liste *Lignes* : toutes les lignes de ce type ; dans *Propriétés* : seulement la sélection |
 | B | étendre la sélection à tout le bloc |
 | Ctrl+G, Ctrl+Maj+G, Ctrl+D | grouper, dégrouper, dupliquer |
 | Clic droit | menu |

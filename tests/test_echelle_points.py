@@ -264,3 +264,54 @@ def test_texte_pose_sur_la_planche(f, app):  # noqa: F811
     app.processEvents()
     n, = c.planche().annotations
     assert 2.4 * n.taille == pytest.approx(18 * CAPITALE) and n.gras and taille(f).value() == 18
+
+
+# --- épaisseur des traits ---
+def champ_mm(f):  # noqa: F811
+    return next(s for s in f.defile.widget().findChildren(QDoubleSpinBox) if s.suffix() == " mm")
+
+
+def test_epaisseur_par_type_et_par_ligne(f, app, tmp_path):  # noqa: F811
+    p = f.projet
+    p.elements += [el("ligne", [(0, i * 5), (30, i * 5)]) for i in range(3)]
+    p.elements[2] = replace(p.elements[2], trait=.1)  # venue d'un scan
+    k = 1000 / 200
+    ep = lambda i: rendu.epaisseur_ligne(p.elements[i], p.styles, k)
+    assert ep(0) == 0 and ep(2) == pytest.approx(.5)
+    f.listes["ligne"].setCurrentRow(0)
+    assert "Paroi" in f.titre_ep.text()
+    f.reglage_ep.setValue(.8)
+    f.reglage_ep.editingFinished.emit()
+    assert [ep(i) for i in range(3)] == [.8, .8, .8]  # toutes les parois, scannées comprises
+    f.modele.choisir({p.elements[0].id, p.elements[2].id})
+    assert champ_mm(f).value() == .8
+    champ_mm(f).setValue(1.5)
+    champ_mm(f).editingFinished.emit()
+    app.processEvents()
+    assert [ep(i) for i in range(3)] == [1.5, .8, 1.5]
+    p.enregistrer(str(tmp_path / "a.speleo"))
+    q = Projet.ouvrir(str(tmp_path / "a.speleo"))
+    assert q.styles == {"paroi": .8} and q.elements == p.elements
+    f.annuler()
+    f.annuler()
+    assert p.styles == {} and [ep(i) for i in range(2)] == [0, 0]
+    f.refaire()
+    assert p.styles == {"paroi": .8} and f.reglage_ep.value() == .8
+
+
+def test_epaisseur_visible_sur_la_planche(f):  # noqa: F811
+    """Mesurée sur l'image : 2 mm demandés, 2 mm tracés, quelle que soit l'échelle."""
+    from PySide6.QtGui import QImage, QPainter
+    f.projet.elements += [el("ligne", [(0, 0), (30, 0)], epaisseur=2.0)]
+    for echelle in (100, 5000):
+        pl = op.planche_detail(f.projet, PLAN, (-1, -5, 31, 5), "x", None or "", "A4", echelle)
+        im = QImage(2970, 2100, QImage.Format_RGB32)
+        im.fill(Qt.white)
+        qp = QPainter(im)
+        qp.scale(10, 10)
+        rendu.dessiner_planche(qp, f.projet, pl, rendu.Cache())
+        qp.end()
+        c = rendu.repere_vue(pl.vues[0]).mm((15, 0))
+        x, y = int(c[0] * 10), int(c[1] * 10)
+        noir = sum(im.pixelColor(x, j).lightness() < 128 for j in range(y - 25, y + 25))
+        assert 18 <= noir <= 22

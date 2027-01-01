@@ -1,5 +1,8 @@
 # Nouveautés
 
+## 0.7.1
+- Épaisseur des traits : pour toutes les lignes d'un type (sous la liste des lignes), ou pour les lignes sélectionnées.
+
 ## 0.7.0
 - Échelle : la barre du plan est reconnue à l'import et cale le dessin. Un plan non calé n'affiche plus d'échelle.
 - Planche : bouton « Régler l'échelle avec la barre du plan » dans les propriétés de la vue.

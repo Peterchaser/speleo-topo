@@ -100,6 +100,7 @@ class Element:
     lisse: bool = False
     origine: str = ""  # nom du symbole dans TopoDroid
     couleur: str = ""  # vide = celle du type
+    epaisseur: float = 0.0  # mm sur le papier, choisie pour cette ligne ; 0 = celle de son type
     trait: float = 0.0  # épaisseur en mètres sur le terrain ; 0 = celle du type
     gras: bool = False
     hauteur: float = 0.0  # texte : hauteur des majuscules en mètres ; 0 = taille fixe sur le papier
@@ -212,16 +213,18 @@ class Projet:
         self._annuler: list = []
         self._refaire: list = []
         self.reseau = reseau.calculer([], [], [])
+        self.styles: dict[str, float] = {}  # épaisseur (mm) choisie pour toutes les lignes d'un type
 
     # --- historique -------------------------------------------------------
     def _etat(self):
-        return (self.infos, {n: list(getattr(self, n)) for n in LISTES}, self.reseau)
+        return (self.infos, {n: list(getattr(self, n)) for n in LISTES}, self.reseau, dict(self.styles))
 
     def _appliquer(self, etat):
         self.infos = etat[0]
         for n, v in etat[1].items():
             setattr(self, n, list(v))
         self.reseau = etat[2]
+        self.styles = dict(etat[3])
         self.modifie = True
 
     def memoriser(self):
@@ -418,7 +421,8 @@ class Projet:
 
     # --- fichier ------------------------------------------------------------
     def enregistrer(self, chemin: str, copie: bool = False):
-        d = {"format": "speleotopo", "version": VERSION_FICHIER, "infos": asdict(self.infos)}
+        d = {"format": "speleotopo", "version": VERSION_FICHIER, "infos": asdict(self.infos),
+             "styles": self.styles}
         for n in LISTES:
             d[n] = [asdict(o) for o in getattr(self, n)]
         utiles = {n for s in self.scans for n in (s.image, s.source) if n}
@@ -452,6 +456,7 @@ class Projet:
         for n, c in LISTES.items():
             setattr(p, n, [_depuis(c, o) for o in d.get(n, [])])
         p.images = images
+        p.styles = {str(k): float(v) for k, v in d.get("styles", {}).items()}
         p.reseau = reseau.calculer(p.releves, p.liens, p.fixes)
         p.chemin = chemin
         return p

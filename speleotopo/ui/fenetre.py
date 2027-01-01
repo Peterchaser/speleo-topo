@@ -12,7 +12,7 @@ from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QHBoxLayout, QDockWidget, QFileDialog, QFormLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
                                QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabWidget, QToolBar, QTreeWidget,
-                               QTreeWidgetItem, QWidget)
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import __version__, maj, pdfvec, rendu, therion, topodroid
 from .. import operations as op
@@ -111,9 +111,28 @@ class Fenetre(QMainWindow):
             l.itemClicked.connect(lambda it, g=genre: self.activer(g, it.data(Qt.UserRole)))
             self.listes[genre] = l
             self.palette_.addTab(l, titre)
+        self.reglage_ep = dlg.nombre_champ(0, 0, 5, 2, " mm")
+        self.reglage_ep.setSingleStep(.05)
+        self.reglage_ep.setSpecialValueText("d'origine")
+        self.reglage_ep.editingFinished.connect(self._epaisseur_du_type)
+        self.titre_ep = QLabel()
+        self.titre_ep.setWordWrap(True)
+        self.boite_ep = QWidget()
+        h = QHBoxLayout(self.boite_ep)
+        h.setContentsMargins(4, 2, 4, 2)
+        h.addWidget(self.titre_ep, 1)
+        h.addWidget(self.reglage_ep)
+        bas = QWidget()
+        v = QVBoxLayout(bas)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(self.palette_)
+        v.addWidget(self.boite_ep)
+        self.palette_.currentChanged.connect(lambda i: self.boite_ep.setVisible(i == 0))
+        self.listes["ligne"].currentItemChanged.connect(lambda *_: self._montrer_epaisseur())
+        self.listes["ligne"].setCurrentRow(0)
         d2 = QDockWidget("Dessin")
         d2.setObjectName("dessin")
-        d2.setWidget(self.palette_)
+        d2.setWidget(bas)
         self.addDockWidget(Qt.LeftDockWidgetArea, d2)
         self.props = QDockWidget("Propriétés")
         self.props.setObjectName("proprietes")
@@ -125,6 +144,48 @@ class Fenetre(QMainWindow):
         self.defile.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.props.setWidget(self.defile)
         self.addDockWidget(Qt.RightDockWidgetArea, self.props)
+
+    def _type_ligne(self):
+        it = self.listes["ligne"].currentItem()
+        return it.data(Qt.UserRole) if it else "paroi"
+
+    def _montrer_epaisseur(self):
+        t = self._type_ligne()
+        self.titre_ep.setText(f"Épaisseur de toutes les lignes « {LIGNES[t][0]} »")
+        self.reglage_ep.blockSignals(True)
+        self.reglage_ep.setValue(self.projet.styles.get(t, 0.0))
+        self.reglage_ep.blockSignals(False)
+
+    def _epaisseur_du_type(self):
+        """S'applique aux lignes déjà dessinées comme aux suivantes."""
+        t, v = self._type_ligne(), round(self.reglage_ep.value(), 2)
+        if v == self.projet.styles.get(t, 0.0):
+            return
+        self.projet.memoriser()
+        self.projet.styles.pop(t, None)
+        if v:
+            self.projet.styles[t] = max(v, .05)
+        self.actualiser()
+
+    def _epaisseur(self, f, lignes):
+        """Épaisseur propre à ces lignes, en mm sur le papier."""
+        e = lignes[0]
+        mm = (rendu.epaisseur_ligne(e, self.projet.styles, 1000 / self.canevas().echelle)
+              or LIGNES.get(e.type, LIGNES["autre"])[2])
+        s = dlg.nombre_champ(round(mm, 2), .05, 5, 2, " mm")
+        s.setSingleStep(.05)
+
+        def appliquer(v):
+            ids = {x.id for x in lignes}
+            self.projet.memoriser()
+            self.projet.elements = [replace(x, epaisseur=v) if x.id in ids else x for x in self.projet.elements]
+            QTimer.singleShot(0, self.actualiser)
+        s.editingFinished.connect(lambda: abs(s.value() - mm) > .006 and appliquer(round(s.value(), 2)))
+        f.addRow("Épaisseur", s)
+        if any(x.epaisseur for x in lignes):
+            b = QPushButton("Épaisseur normale")
+            b.clicked.connect(lambda: appliquer(0.0))
+            f.addRow(b)
 
     def _action(self, menu, texte, f, touche=None, aide=""):
         a = QAction(texte, self)
@@ -620,6 +681,7 @@ class Fenetre(QMainWindow):
         self.modele.update()
 
     def actualiser(self):
+        self._montrer_epaisseur()
         p = self.projet
         if self.canevas() is self.feuille and not self.feuille.planche():
             self.pile.setCurrentWidget(self.modele)
@@ -764,6 +826,9 @@ class Fenetre(QMainWindow):
             r.activated.connect(lambda _: self._modifier_lot("releve", r.currentData()))
             f.addRow("Suivre le relevé", r)
             self._boutons_couleur(f, lambda c: self._modifier_lot("couleur", c))
+            lignes = [e for e in objet if e.genre == "ligne"]
+            if lignes:
+                self._epaisseur(f, lignes)
             textes = [e for e in objet if e.genre == "texte"]
             if textes:
                 self._corps(f, textes)
@@ -786,6 +851,8 @@ class Fenetre(QMainWindow):
                     self._case(f, "Gras", "gras", objet)
             if objet.genre in ("point", "texte"):
                 self._nombre(f, "Orientation", "angle", objet, -360, 360, "°")
+            if objet.genre == "ligne":
+                self._epaisseur(f, [objet])
             if objet.genre in ("ligne", "aire") and objet.cadre != "feuille":
                 c = self.canevas()
                 f.addRow(QLabel(f"{len(objet.points)} points, {len(c.pts)} choisis" if c.pts else
