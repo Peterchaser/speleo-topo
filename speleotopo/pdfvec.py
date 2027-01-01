@@ -173,6 +173,16 @@ def _chemin(obj, m, page, W, H):
             page.traits.append(Trait(p, "tirets" if tirets else "trait", f, couleur=nom_couleur(rvb), largeur=ep))
 
 
+def _chasse(ch) -> float:
+    """Largeur ordinaire d'un caractère, pour une taille de 1 : la boîte d'un
+    caractère penché ne la donne pas."""
+    if ch in "iljtfrI.,:;'|!()[]-1":
+        return .5 if ch in "1" else .3
+    if ch in "mwMW@%":
+        return .85
+    return .68 if ch.isupper() else .55
+
+
 def _textes(page_, vers, W, H):
     """Regroupe les caractères en lignes de texte."""
     tp = page_.get_textpage()
@@ -198,8 +208,8 @@ def _textes(page_, vers, W, H):
         if not ch or ch in "\r\n" or not ch.isprintable():
             clore()
             continue
-        if ch.isspace():  # souvent ajoutée par le lecteur, sans taille ni position fiables
-            if mot and not mot["s"].endswith(" "):
+        if ch.isspace():  # une espace devinée par le lecteur n'est pas fiable, surtout en texte penché
+            if mot and not c.FPDFText_IsGenerated(tp, i) and not mot["s"].endswith(" "):
                 mot["s"] += " "
             continue
         if not c.FPDFText_GetCharOrigin(tp, i, o1, o2):
@@ -224,10 +234,10 @@ def _textes(page_, vers, W, H):
             mot = {"s": "", "p": p, "ang": ang, "t": t, "cap": 0, "fin": 0.0,
                    "c": nom_couleur((r.value, v.value, b.value))}
             le_long = 0.0
-        elif not mot["s"].endswith(" ") and le_long - mot["fin"] > .28 * t:
+        elif not mot["s"].endswith(" ") and le_long - mot["fin"] > .17 * t:
             mot["s"] += " "
         mot["s"] += ch
-        mot["fin"] = le_long + (larg if abs(ang) < 1 else .55 * t)
+        mot["fin"] = le_long + max(larg + .04 * t if abs(ang) < 1 else 0, .95 * _chasse(ch) * t)
         if (ch.isupper() and ch.isascii()) or ch.isdigit():  # pas l'accent de « É »
             mot["cap"] = max(mot["cap"], haut if abs(ang) < 1 else .7 * t)
     clore()

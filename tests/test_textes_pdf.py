@@ -163,3 +163,39 @@ def test_element_texte_suit_le_calage():
     p.recaler_scan("s", op.caler_par_echelle((0, 0), (100, 0), 50, ((0, 0), (10, 0))))  # nord à droite
     e, l = p.elements
     assert abs(e.hauteur - 6) < 1e-9 and abs(e.angle + 90) < 1e-6 and abs(l.trait - 1) < 1e-9
+
+
+def pdf_brut(contenu: str) -> bytes:
+    """PDF minimal en Helvetica, pour choisir exactement comment le texte y est écrit."""
+    flux = contenu.encode("latin-1")
+    objets = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+              b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 400] /Contents 4 0 R "
+              b"/Resources << /Font << /F 5 0 R >> >> >>",
+              b"<< /Length %d >>\nstream\n%s\nendstream" % (len(flux), flux),
+              b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
+    d, pos = b"%PDF-1.4\n", []
+    for i, o in enumerate(objets, 1):
+        pos.append(len(d))
+        d += b"%d 0 obj\n%s\nendobj\n" % (i, o)
+    x = len(d)
+    d += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % p for p in pos)
+    return d + b"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % x
+
+
+@pytest.mark.parametrize("angle", [0, 20, 45, 90, -30, -60])
+@pytest.mark.parametrize("ecrit", ["(VIA LACTEA) Tj", "[(VIA) -278 (LACTEA)] TJ", "[(V) 20 (I) 35 (A) -300 (L) 40 (ACTEA)] TJ",
+                                   "[(V) 0 (I) 0 (A) 0 ( ) 0 (L) 0 (A) 0 (C) 0 (T) 0 (E) 0 (A)] TJ"])
+def test_espaces_des_textes_penches(angle, ecrit):
+    a, b = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    page = pdfvec.lire(pdf_brut(f"BT /F 12 Tf {a:.5f} {b:.5f} {-b:.5f} {a:.5f} 300 200 Tm {ecrit} ET"))
+    (t,) = page.traits
+    assert t.texte == "VIA LACTEA" and abs(t.angle + angle) < .1 and math.dist(t.points[0], (300, 200)) < .01
+
+
+def test_mots_du_pdf():
+    for s in ("Cascade de 15 m", "L'Etoile d'Eric", "1048 (-376)", "P 12", "Illimit\xe9 fil"):
+        ecrit = s.replace("(", "\\(").replace(")", "\\)")
+        (t,) = pdfvec.lire(pdf_brut(f"BT /F 10 Tf 50 50 Td ({ecrit}) Tj ET")).traits
+        assert t.texte == s
+    deux = pdfvec.lire(pdf_brut("BT /F 10 Tf 50 50 Td (R2) Tj 80 0 Td (P8) Tj 0 -30 Td (E) Tj ET")).traits
+    assert [t.texte for t in deux] == ["R2", "P8", "E"]
