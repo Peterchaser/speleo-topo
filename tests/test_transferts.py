@@ -258,3 +258,56 @@ def test_infos_saisies_et_fichier(g, tmp_path):
     assert q.planches == p.planches and q.elements == p.elements and q.infos == p.infos
     rendu.exporter_pdf(q, str(tmp_path / "a.pdf"))
     assert rendu.nombre_echelle(4712.35) == "4 710" and rendu.nombre_echelle(500) == "500"
+
+
+def test_un_detail_et_sa_planche_ont_le_meme_nom(g, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+    p = g.projet
+    gen = feuille_generale(g).vues[0]
+    p.planches.append(op.planche_detail(p, PLAN, (1, 1, 6, 6), "Zone 2", gen.id))
+    p.planches.append(op.planche_detail(p, PLAN, (8, 8, 12, 12), "Zone 3", gen.id))
+    g.actualiser()
+    noms = lambda: [p.nom_planche(x) for x in p.planches]
+    arbre = lambda: [g.arbre.topLevelItem(3).child(i).text(0) for i in range(len(p.planches))]
+    assert noms() == ["Vue d'ensemble", "Détail A : Zone 2", "Détail B : Zone 3"]
+    assert arbre()[1].startswith("2. Détail A : Zone 2")
+    det = p.planches[1]
+
+    def verifier(nom):
+        assert noms()[1] == f"Détail A : {nom}" and arbre()[1].startswith(f"2. Détail A : {nom}")
+        assert p.planches[1].nom == p.planches[1].vues[0].titre == p.nom_detail(p.planches[1].vues[0]) == nom
+        assert noms()[2] == "Détail B : Zone 3"
+    # depuis l'arbre, F2 ou le repère ; le préfixe retapé n'est pas doublé
+    for id_, saisi, nom in ((det.id, "Les amonts", "Les amonts"), (det.vues[0].id, "Détail A : Galérics", "Galérics")):
+        monkeypatch.setattr(QInputDialog, "getText", lambda *a, t=saisi, **k: (t, True))
+        g.renommer(id_)
+        verifier(nom)
+    # depuis le panneau, sur la vue puis sur la planche
+    g.montrer_planche(det.id)
+    g.montrer_proprietes(p.planches[1].vues[0])
+    g._modifier("titre", "Salle")
+    g.actualiser()
+    verifier("Salle")
+    g.montrer_proprietes(p.planches[1])
+    g._modifier("nom", "Puits")
+    g.actualiser()
+    verifier("Puits")
+    g._modifier("legende", False)  # le panneau n'est pas périmé : le nom reste
+    g.actualiser()
+    verifier("Puits")
+    # directement sur la feuille
+    c = g.feuille
+    c.grab()
+    t = c.boites["titre:" + det.vues[0].id]
+    double(c, c.ecran((t.left() + 5, t.center().y())))
+    assert c.editeur.toPlainText() == "Puits"
+    QTest.keyClicks(c.editeur, "Siphon")
+    QTest.keyClick(c.editeur, Qt.Key_Return)
+    verifier("Siphon")
+    g.annuler()
+    verifier("Puits")
+    # la lettre suit l'ordre des feuilles ; une planche ordinaire garde son nom
+    p.planches[1], p.planches[2] = p.planches[2], p.planches[1]
+    assert noms()[1:] == ["Détail A : Zone 3", "Détail B : Puits"]
+    p.renommer(p.planches[0].id, "Général")
+    assert noms()[0] == "Général" and p.planches[0].vues[0].titre == "Vue d'ensemble"

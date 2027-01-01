@@ -1212,8 +1212,8 @@ class CanevasPlanche(Edition):
         elif quoi and quoi.startswith("titre:"):
             v = next(x for x in pl.vues if x.id == quoi[6:])
             r = self.boites[quoi]
-            self._saisie(v.titre, (r.left(), r.bottom() - 1), 3.2, lambda t: self.remplacer(v.id, replace(
-                next(x for x in self.planche().vues if x.id == v.id), titre=t)))
+            self._saisie(self.projet.nom_detail(v) or v.titre, (r.left(), r.bottom() - 1), 3.2,
+                         lambda t: self.projet.renommer(v.id, t))
 
     def _saisie(self, texte, p, h, appliquer):
         self.fermer_editeur()

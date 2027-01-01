@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import random
 import re
+from dataclasses import replace
 from functools import lru_cache
 
 from PySide6.QtCore import QMarginsF, QPointF, QRectF, QSizeF, Qt
@@ -576,8 +577,11 @@ def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mi
         for p2, enfant in projet.toutes_vues():
             if enfant.parent == v.id and (enfant.repere or enfant.cadre == v.cadre):
                 boites["repere:" + enfant.id] = rect_detail(v, enfant)
-                _renvoi(pt, rect_detail(v, enfant), reperes[enfant.id], numeros[enfant.id], r)
+                _renvoi(pt, rect_detail(v, enfant), reperes[enfant.id], numeros[enfant.id], r,
+                        projet.nom_detail(enfant))
         qp.restore()
+        if v.id in reperes:
+            v = replace(v, titre=projet.nom_detail(v))
         _habillage_vue(pt, v, r, reperes.get(v.id), numeros.get(v.parent), deco)
     for e in pl.annotations:
         _annotation(pt, e, e.points)
@@ -588,12 +592,13 @@ def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mi
     return boites
 
 
-def _renvoi(pt, z: QRectF, lettre, feuille, limite):
+def _renvoi(pt, z: QRectF, lettre, feuille, limite, nom=""):
     pt.rect(z, BLEU, .3, style="tirets")
     vis = z.intersected(limite)
     y = vis.top() - 1 if vis.top() - 4 > limite.top() else vis.top() + 3.5
-    x = min(max(vis.left() + .5, limite.left() + .5), limite.right() - 24)
-    pt.texte(x, y, f"{lettre}  (feuille {feuille})", 2.4, BLEU, gras=True, halo=True)
+    s = f"{lettre} : {nom}  (feuille {feuille})" if nom else f"{lettre}  (feuille {feuille})"
+    x = max(min(vis.left() + .5, limite.right() - largeur_texte(s, 2.4, True) - 1), limite.left() + .5)
+    pt.texte(x, y, s, 2.4, BLEU, gras=True, halo=True)
 
 
 def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent, deco):
@@ -750,7 +755,7 @@ def _cartouche(pt, projet, pl, L, H):
     _ajuste(pt, x + 3, y + 9, i.titre, 5.5, c1 - 6, gras=True)
     _ajuste(pt, x + 3, y + 15, i.lieu, 2.5, c1 - 6)
     _ajuste(pt, x + 3, y + 20, i.societe, 2.5, c1 - 6)
-    _ajuste(pt, x + 3, y + 28, pl.nom, 3.6, c1 - 6, gras=True)
+    _ajuste(pt, x + 3, y + 28, projet.nom_planche(pl), 3.6, c1 - 6, gras=True)
     _ajuste(pt, x + 3, y + 33.5, f"Topographie : {i.equipe}", 2, c1 - 6)
     _ajuste(pt, x + 3, y + 37, i.notes, 2, c1 - 6)
     ech = {v.echelle for v in pl.vues}

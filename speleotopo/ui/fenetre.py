@@ -183,6 +183,8 @@ class Fenetre(QMainWindow):
         self._action(m, "Mettre la sélection sur une planche…", self.selection_sur_planche)
         self._action(m, "Créer un détail (tracer un rectangle)", lambda: self.activer("zone"), "D")
         m.addSeparator()
+        self._action(m, "Renommer la planche ou le détail…", lambda: self.renommer(
+            self.feuille.id if self.canevas() is self.feuille else ""), "F2")
         self._action(m, "Monter la planche", lambda: self.deplacer_planche(-1))
         self._action(m, "Descendre la planche", lambda: self.deplacer_planche(1))
         m = b.addMenu("&Affichage")
@@ -394,13 +396,19 @@ class Fenetre(QMainWindow):
         """Menu du clic droit sur une feuille."""
         c, m = self.feuille, QMenu(self)
         o = c.objet()
+        if c.quoi and c.quoi.startswith("repere:"):
+            vue = c.quoi[7:]
+            m.addAction("Renommer le détail…", lambda: self.proteger(self.renommer, vue))
+            m.addAction("Ouvrir la feuille du détail", lambda: self._ouvrir_detail(vue))
+        elif isinstance(o, Vue):
+            m.addAction("Renommer…", lambda: self.proteger(self.renommer, o.id))
         if isinstance(o, Vue):
             if o.cadre != "projection":
                 m.addAction("Modifier le contenu de la vue", lambda: c.activer_vue(o))
             s = m.addMenu("Envoyer vers la planche")
             for i, pl in enumerate(self.projet.planches):
                 if pl.id != c.id:
-                    s.addAction(f"{i + 1}. {pl.nom}", lambda x=pl.id: self.proteger(self.envoyer_vue, o.id, x))
+                    s.addAction(f"{i + 1}. {self.projet.nom_planche(pl)}", lambda x=pl.id: self.proteger(self.envoyer_vue, o.id, x))
             s.setEnabled(len(self.projet.planches) > 1)
             if o.caches:
                 m.addAction("Réafficher les éléments masqués", lambda: self._modifier("caches", ()))
@@ -528,7 +536,7 @@ class Fenetre(QMainWindow):
 
     def selection_sur_planche(self):
         ids = self._ids_selection()
-        choix = [("Nouvelle planche", "")] + [(f"{i + 1}. {x.nom}", x.id) for i, x in enumerate(self.projet.planches)]
+        choix = [("Nouvelle planche", "")] + [(f"{i + 1}. {self.projet.nom_planche(x)}", x.id) for i, x in enumerate(self.projet.planches)]
         d = dlg.DialogueListe(self, "Mettre sur une planche", f"{len(ids)} éléments. La vue restera liée au dessin.",
                               choix, "Planche")
         if not d.ok():
@@ -626,7 +634,7 @@ class Fenetre(QMainWindow):
         groupe("Espaces de dessin", [(nom_cadre(c), ("cadre", c)) for c in p.cadres()])
         groupe("Relevés", [(f"{x.nom}  [{x.origine}]", ("releve", x.nom)) for x in p.releves])
         groupe("Scans", [(x.nom + ("" if x.visible else "  (masqué)"), ("scan", x.id)) for x in p.scans])
-        groupe("Planches", [(f"{i + 1}. {x.nom}  [{x.format}]", ("planche", x.id)) for i, x in enumerate(p.planches)])
+        groupe("Planches", [(f"{i + 1}. {p.nom_planche(x)}  [{x.format}]", ("planche", x.id)) for i, x in enumerate(p.planches)])
         self.coordonnees("")
         if r.pos:
             self.pos_texte.setText(f"Développement {r.developpement:.0f} m, dénivelé {r.denivele:.0f} m")
@@ -636,7 +644,11 @@ class Fenetre(QMainWindow):
             self._rafraichir_selection()
         elif isinstance(self.selection, (Vue, Element)):
             self.montrer_proprietes(self.feuille.objet() if self.canevas() is self.feuille else None)
-        elif not isinstance(self.selection, (Planche, Scan)):
+        elif isinstance(self.selection, (Planche, Scan)):
+            n = next((x for x in p.planches + p.scans if x.id == self.selection.id), None)
+            if n is not self.selection:  # changé ailleurs : ne pas laisser un panneau périmé
+                self.montrer_proprietes(n)
+        else:
             self.montrer_proprietes(None)
         self.modele.update()
         self.feuille.update()
@@ -660,6 +672,25 @@ class Fenetre(QMainWindow):
         d = it.data(0, Qt.UserRole)
         if d and d[0] == "releve":
             self.proteger(self.editer_releve, d[1])
+        elif d and d[0] == "planche":
+            self.proteger(self.renommer, d[1])
+
+    def renommer(self, id_):
+        """Planche ou détail : demande le nouveau nom et l'applique partout."""
+        p = self.projet
+        pl = next((x for x in p.planches if x.id == id_ or any(v.id == id_ for v in x.vues)), None)
+        if pl is None:
+            raise ValueError("Ouvrir d'abord la planche à renommer.")
+        d = p.detail_de(pl)
+        v = next((v for v in pl.vues if v.id == id_), d[1] if d else None)
+        lettre = p.reperes_details().get(v.id) if v else None
+        avant = (p.nom_detail(v) or v.titre) if v else pl.nom
+        nom, ok = QInputDialog.getText(self, "Renommer", f"Nom du détail {lettre} (sa planche et son repère suivent) :"
+                                       if lettre else "Nom :", text=avant)
+        if ok and nom.strip() and nom.strip() != avant:
+            p.memoriser()
+            p.renommer(id_, nom)
+            self.actualiser()
 
     def _menu_arbre(self, pos):
         it = self.arbre.itemAt(pos)
@@ -669,6 +700,8 @@ class Fenetre(QMainWindow):
         m = QMenu(self)
         if d[0] == "releve":
             m.addAction("Modifier les visées…", lambda: self.proteger(self.editer_releve, d[1]))
+        if d[0] == "planche":
+            m.addAction("Renommer…", lambda: self.proteger(self.renommer, d[1]))
         m.addAction("Supprimer", lambda: self.proteger(self.supprimer_objet, d))
         m.exec(self.arbre.viewport().mapToGlobal(pos))
 
@@ -759,7 +792,7 @@ class Fenetre(QMainWindow):
                 b.setToolTip("Ou double-cliquer dans la vue")
                 b.clicked.connect(lambda: self.feuille.activer_vue(self.feuille.objet()))
                 f.addRow(b)
-            self._saisie(f, "Titre", "titre", objet)
+            self._saisie(f, "Nom du détail" if objet.id in self.projet.reperes_details() else "Titre", "titre", objet)
             e = QLineEdit(f"1:{rendu.nombre(objet.echelle)}")
             e.editingFinished.connect(lambda: self.proteger(
                 lambda: self._modifier("echelle", dlg.lire_echelle(e.text()) or self.selection.echelle)))
@@ -801,7 +834,10 @@ class Fenetre(QMainWindow):
             return
         self.projet.memoriser()
         n = replace(o, **{champ: valeur})
-        if isinstance(o, Planche):
+        if (isinstance(o, Planche) and champ == "nom") or (isinstance(o, Vue) and champ == "titre"):
+            self.projet.renommer(o.id, valeur)
+            n = next(x for p in self.projet.planches for x in (p, *p.vues) if x.id == o.id)
+        elif isinstance(o, Planche):
             self.projet.remplacer("planches", o.id, n)
         elif isinstance(o, Scan):
             self.projet.remplacer("scans", o.id, n)
@@ -1244,7 +1280,8 @@ class Fenetre(QMainWindow):
             if choix[0] == "vue":
                 v = next(v for _, v in self.projet.toutes_vues() if v.id == choix[1])
                 self.projet.memoriser()
-                op.remplacer_vue(self.projet, replace(v, parent=parent, repere=tuple(zone)))
+                pv = next(p for p, x in self.projet.toutes_vues() if x.id == v.id)
+                op.remplacer_vue(self.projet, replace(v, parent=parent, repere=tuple(zone), titre=v.titre or pv.nom))
                 self.activer("selection")
                 self.actualiser()
                 self.statusBar().showMessage("Zone repérée. Double-clic sur le bord du repère : ouvrir le détail.")

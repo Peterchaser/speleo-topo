@@ -1,5 +1,9 @@
 # Nouveautés
 
+## 0.6.1
+- Renommer un détail (F2, ou clic droit) renomme aussi sa planche, son cartouche et son repère.
+- La planche d'un détail s'appelle « Détail A : nom du détail ».
+
 ## 0.6.0
 - Un détail peut montrer un autre dessin que la zone repérée : choisir « Montrer » en créant le détail.
 - Couper, copier, coller entre le plan et les planches, et d'une planche à l'autre.

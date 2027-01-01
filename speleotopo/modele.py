@@ -12,6 +12,7 @@ import cmath
 import json
 import math
 import os
+import re
 import tempfile
 import uuid
 import zipfile
@@ -295,6 +296,44 @@ class Projet:
                         break
                 reperes[v.id] = lettre
         return reperes
+
+    # --- noms : un détail et sa planche n'en ont qu'un, commun ---
+    def detail_de(self, pl: Planche):
+        """(lettre, vue) si cette planche est la feuille d'un détail, sinon None."""
+        reperes = self.reperes_details()
+        l = [v for v in pl.vues if v.id in reperes]
+        return (reperes[l[0].id], l[0]) if len(l) == 1 else None
+
+    def nom_planche(self, pl: Planche) -> str:
+        """« Détail A : Les amonts des Galérics » pour la feuille d'un détail."""
+        d = self.detail_de(pl)
+        if not d:
+            return pl.nom
+        nom = d[1].titre or pl.nom
+        return f"Détail {d[0]} : {nom}" if nom else f"Détail {d[0]}"
+
+    def nom_detail(self, v: Vue) -> str:
+        if v.titre:
+            return v.titre
+        pl = next((p for p in self.planches if any(x.id == v.id for x in p.vues)), None)
+        return pl.nom if pl and self.detail_de(pl) else ""
+
+    def renommer(self, id_: str, nom: str):
+        """Renomme une planche ou une vue ; un détail et sa feuille changent ensemble."""
+        nom = re.sub(r"^\s*détail\s+[A-Z]{1,2}\s*:\s*", "", nom, flags=re.I).strip()
+        for i, pl in enumerate(self.planches):
+            vue = next((v for v in pl.vues if v.id == id_), None)
+            if pl.id != id_ and vue is None:
+                continue
+            d = self.detail_de(pl)
+            if d and (vue is None or vue.id == d[1].id):
+                vue, n = d[1], replace(pl, nom=nom)
+            else:
+                n = pl if vue else replace(pl, nom=nom)
+            if vue:
+                n = replace(n, vues=tuple(replace(v, titre=nom) if v.id == vue.id else v for v in n.vues))
+            self.planches[i] = n
+            return
 
     # --- topographie --------------------------------------------------------
     def recalculer(self):
