@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDockWidget, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QHBoxLayout, QDockWidget, QFileDialog, QFormLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
                                QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabWidget, QToolBar, QTreeWidget,
                                QTreeWidgetItem, QWidget)
@@ -22,6 +22,7 @@ from . import dialogues as dlg
 from .canevas import CanevasModele, CanevasPlanche
 from .vectorisation import DialogueVectorisation
 
+CAPITALE = .716 * 25.4 / 72  # mm de hauteur d'une majuscule, par point de taille
 FILTRE = "Projet SpéléoTopo (*.speleo)"
 
 
@@ -65,6 +66,9 @@ class Fenetre(QMainWindow):
             c.selection.connect(self.montrer_proprietes)
             c.change.connect(self.actualiser)
             c.fin_outil.connect(lambda: self.activer("selection"))
+        for c in (self.modele, self.feuille):
+            c.texte_cree.connect(lambda: self.activer("selection"))
+        self.feuille.points_scan.connect(self.fin_points_scan)
         self.modele.zone_choisie.connect(self.detail_depuis_modele)
         self.modele.cheminement.connect(self.fin_cheminement)
         self.modele.points_scan.connect(self.fin_points_scan)
@@ -372,6 +376,12 @@ class Fenetre(QMainWindow):
         l = c.elements_sel()
         if len(l) == 1 and l[0].genre in ("texte", "fleche", "cote", "point"):
             m.addAction("Modifier le texte", lambda: c.editer_texte(l[0]))
+        if len(l) == 1 and l[0].genre in ("ligne", "aire"):
+            if c.pts:
+                m.addAction("Supprimer les points choisis", c.supprimer_points)
+                if l[0].genre == "ligne":
+                    m.addAction("Effacer ce morceau et couper la ligne", lambda: c.supprimer_points(True))
+            m.addAction("Ajouter un point ici", c.ajouter_point)
         m.addAction("Sélectionner tout le bloc", lambda: self.proteger(c.choisir_bloc))
         if len(l) > 1:
             m.addAction("Grouper", c.grouper)
@@ -754,10 +764,12 @@ class Fenetre(QMainWindow):
             r.activated.connect(lambda _: self._modifier_lot("releve", r.currentData()))
             f.addRow("Suivre le relevé", r)
             self._boutons_couleur(f, lambda c: self._modifier_lot("couleur", c))
-            if all(e.hauteur for e in objet):
-                h = dlg.nombre_champ(objet[0].hauteur, .01, 1000, 2, " m")
-                h.editingFinished.connect(lambda: self._modifier_lot("hauteur", h.value()))
-                f.addRow("Hauteur des lettres", h)
+            textes = [e for e in objet if e.genre == "texte"]
+            if textes:
+                self._corps(f, textes)
+                b = QPushButton("Gras" if not all(e.gras for e in textes) else "Maigre")
+                b.clicked.connect(lambda: self._modifier_lot("gras", not all(e.gras for e in textes)))
+                f.addRow(b)
             b = QPushButton("Supprimer ces éléments")
             b.clicked.connect(lambda: self.canevas().supprimer())
             f.addRow(b)
@@ -769,12 +781,28 @@ class Fenetre(QMainWindow):
                 self._choix(f, "Type", "type", {k: v[0] for k, v in TABLES[objet.genre].items()}, objet)
             if objet.genre in ("point", "texte", "fleche", "cote"):
                 self._saisie(f, "Texte", "texte", objet)
-                if objet.hauteur:
-                    self._nombre(f, "Hauteur des lettres", "hauteur", objet, .01, 1000, " m")
-                else:
-                    self._nombre(f, "Taille", "taille", objet, .2, 10)
+                self._corps(f, [objet])
+                if objet.genre == "texte":
+                    self._case(f, "Gras", "gras", objet)
             if objet.genre in ("point", "texte"):
                 self._nombre(f, "Orientation", "angle", objet, -360, 360, "°")
+            if objet.genre in ("ligne", "aire") and objet.cadre != "feuille":
+                c = self.canevas()
+                f.addRow(QLabel(f"{len(objet.points)} points, {len(c.pts)} choisis" if c.pts else
+                                f"{len(objet.points)} points : en cliquer un, ou tracer un rectangle autour de "
+                                "plusieurs, pour les supprimer"))
+                f.itemAt(f.rowCount() - 1, QFormLayout.SpanningRole).widget().setWordWrap(True)
+                if c.pts:
+                    for nom, trou in (("Supprimer ces points (Suppr)", False), ("Effacer ce morceau et couper", True)):
+                        if trou and objet.genre == "aire":
+                            continue
+                        b = QPushButton(nom)
+                        b.clicked.connect(lambda _, t=trou: self.proteger(c.supprimer_points, t))
+                        f.addRow(b)
+                else:
+                    b = QPushButton("Alléger : moins de points")
+                    b.clicked.connect(lambda: self.proteger(c.alleger))
+                    f.addRow(b)
             if objet.genre == "ligne":
                 self._case(f, "Inverser le côté ou le sens", "inverse", objet)
                 self._case(f, "Ligne fermée", "ferme", objet)
@@ -793,9 +821,22 @@ class Fenetre(QMainWindow):
                 b.clicked.connect(lambda: self.feuille.activer_vue(self.feuille.objet()))
                 f.addRow(b)
             self._saisie(f, "Nom du détail" if objet.id in self.projet.reperes_details() else "Titre", "titre", objet)
-            e = QLineEdit(f"1:{rendu.nombre(objet.echelle)}")
+            calee = op.vue_calee(self.projet, objet)
+            if not calee:
+                x = QLabel("<span style='color:#c00'><b>Échelle inconnue.</b> Ce plan n'a pas encore été calé sur sa "
+                           "barre d'échelle.</span>")
+                x.setWordWrap(True)
+                f.addRow(x)
+            if objet.cadre != "projection" and not self.projet.reseau.pos:
+                b = QPushButton("Régler l'échelle avec la barre du plan…")
+                b.clicked.connect(lambda: self.proteger(self.echelle_de_la_vue))
+                f.addRow(b)
+            e = QLineEdit(f"1:{rendu.nombre_echelle(objet.echelle)}")
+            avant = e.text()
             e.editingFinished.connect(lambda: self.proteger(
-                lambda: self._modifier("echelle", dlg.lire_echelle(e.text()) or self.selection.echelle)))
+                lambda: e.text() != avant and self._modifier("echelle", dlg.lire_echelle(e.text())
+                                                             or self.selection.echelle)))
+            e.setEnabled(calee)
             f.addRow("Échelle", e)
             if objet.cadre == "projection":
                 self._nombre(f, "Direction du regard", "azimut", objet, 0, 360, "°")
@@ -814,6 +855,8 @@ class Fenetre(QMainWindow):
                 f.addRow(b)
         elif isinstance(objet, Scan):
             f.addRow(QLabel("<b>Scan</b>"))
+            f.addRow(QLabel("À sa vraie échelle." if objet.cale is not False else
+                            "<span style='color:#c00'><b>Échelle inconnue</b> : à caler.</span>"))
             self._saisie(f, "Nom", "nom", objet)
             self._nombre(f, "Opacité", "opacite", objet, .05, 1)
             self._case(f, "Visible", "visible", objet)
@@ -848,6 +891,41 @@ class Fenetre(QMainWindow):
         self.selection = n
         # différé : reconstruire le panneau pendant le signal détruirait le champ émetteur
         QTimer.singleShot(0, self.actualiser)
+
+    def _corps(self, f, textes):
+        """Taille des lettres en points, comme dans un traitement de texte, sur le papier."""
+        e = textes[0]
+        mm = e.hauteur * 1000 / self.canevas().echelle if e.hauteur else 2.4 * e.taille
+        s = dlg.nombre_champ(round(mm / CAPITALE, 1), .5, 500, 1, " pt")
+        s.setToolTip("À l'échelle de la vue active, ou à l'échelle de dessin dans le plan.")
+
+        def appliquer(pt):
+            k = pt * CAPITALE / mm
+            if abs(k - 1) < .004:
+                return
+            ids = {x.id for x in textes}
+            agrandi = lambda x: replace(x, taille=x.taille * k) if not x.hauteur else replace(x, hauteur=x.hauteur * k)
+            if len(textes) > 1:  # même taille pour tous
+                h = pt * CAPITALE * self.canevas().echelle / 1000
+                agrandi = lambda x: replace(x, taille=pt * CAPITALE / 2.4) if not x.hauteur else replace(x, hauteur=h)
+            self.projet.memoriser()
+            if e.cadre == "feuille":
+                n = agrandi(e)
+                self.feuille.remplacer(e.id, n)
+                self.selection = n
+            else:
+                self.projet.elements = [agrandi(x) if x.id in ids else x for x in self.projet.elements]
+            QTimer.singleShot(0, self.actualiser)
+        s.editingFinished.connect(lambda: appliquer(s.value()))
+        f.addRow("Taille", s)
+        w = QWidget()
+        l = QHBoxLayout(w)
+        l.setContentsMargins(0, 0, 0, 0)
+        for nom, k in (("A-", 1 / 1.2), ("A+", 1.2)):
+            b = QPushButton(nom)
+            b.clicked.connect(lambda _, k=k: appliquer(s.value() * k))
+            l.addWidget(b)
+        f.addRow("", w)
 
     def _boutons_couleur(self, f, appliquer):
         def choisir():
@@ -907,6 +985,10 @@ class Fenetre(QMainWindow):
         return r == QMessageBox.Discard
 
     def _installer(self, projet):
+        for i, s in enumerate(projet.scans):
+            if s.cale is None:  # projet d'avant la 0.7 : encore à la taille provisoire de l'import ?
+                l = QImage.fromData(projet.images.get(s.image, b"")).width()
+                projet.scans[i] = replace(s, cale=not l or abs(abs(complex(*s.transfo[:2])) * l - 100) > 1e-6)
         self.projet, self.selection = projet, None
         for c in (self.modele, self.feuille):
             c.cache = rendu.Cache()
@@ -1086,6 +1168,9 @@ class Fenetre(QMainWindow):
             im.save(b, "PNG")
             donnees = bytes(tampon)
         cadre = self.modele.cadre
+        if cadre == PLAN and not self.projet.reseau.pos and any(s.cadre == PLAN for s in self.projet.scans):
+            # chaque plan a son échelle : le deuxième ne se mélange pas au premier
+            cadre = self.projet.cadre_libre(os.path.splitext(os.path.basename(chemin))[0])
         id_ = nouvel_id()
         self.projet.memoriser()
         self.projet.images[id_ + ext] = donnees
@@ -1096,7 +1181,7 @@ class Fenetre(QMainWindow):
         x, y = self.modele.centre
         k = 100 / im.width()  # provisoire : 100 m de large, jusqu'au calage
         s = Scan(id_, os.path.basename(chemin), id_ + ext, (k, 0.0, x - 50, y + k * im.height() / 2), cadre,
-                 source=source, page=page)
+                 source=source, page=page, cale=False)
         self.projet.scans.append(s)
         self.montrer_modele(cadre)
         self.actualiser()
@@ -1130,8 +1215,48 @@ class Fenetre(QMainWindow):
         self.modele.ajuster()
         self.montrer_proprietes(n)
         nt = sum(t.classe == "texte" for t in traits)
-        self.statusBar().showMessage(f"{len(traits)} éléments créés, dont {nt} textes. Il faut maintenant caler le scan : le dessin "
-                                     "prendra sa vraie taille.")
+        self.statusBar().showMessage(f"{len(traits)} éléments créés, dont {nt} textes.")
+        if n.cale is False:
+            self.proposer_calage(n)
+
+    def proposer_calage(self, scan):
+        """Juste après l'import : sans calage, aucune échelle n'est juste."""
+        barre = self._barre_dessinee([e.id for e in self.projet.elements if e.scan == scan.id and not e.groupe])
+        b = QMessageBox(QMessageBox.Question, "Échelle du plan", "", QMessageBox.NoButton, self)
+        if barre:
+            (x0, y0), (x1, y1), m = barre
+            l = abs(x1 - x0)
+            self.modele.cadrer_sur((x0 - l / 2, y0 - l / 2, x1 + l / 2, y1 + l / 2))
+            b.setText(f"J'ai trouvé une barre d'échelle de {m:g} m, encadrée au centre de l'écran. "
+                      "L'utiliser pour mettre le plan à sa vraie taille ?")
+            self.modele.cadre_sel = [(x0, y0 - l / 8), (x1, y1 + l / 8)]
+            self.modele.update()
+            oui = b.addButton(f"Oui, {m:g} m", QMessageBox.AcceptRole)
+        else:
+            b.setText("Je n'ai pas trouvé la barre d'échelle. Sans elle, les échelles des planches resteraient "
+                      "inconnues.")
+            oui = None
+        clic = b.addButton("Je clique la barre moi-même", QMessageBox.ActionRole)
+        b.addButton("Plus tard", QMessageBox.RejectRole)
+        choix = self._demander(b)
+        self.modele.cadre_sel = None
+        if choix is oui and oui is not None:
+            px = [op.monde_vers_pixel(scan, q) for q in barre[:2]]
+            self.projet.memoriser()
+            op.recaler(self.projet, scan.id, op.caler_par_echelle(*px, barre[2], origine_monde=barre[0]))
+            self.selection = next(s for s in self.projet.scans if s.id == scan.id)
+            self.actualiser()
+            self.montrer_proprietes(self.selection)
+            self.statusBar().showMessage(f"Plan à sa vraie taille, d'après sa barre de {barre[2]:g} m.")
+        elif choix is clic:
+            self.montrer_proprietes(scan)
+            self.caler_echelle()
+            return
+        self.modele.ajuster()
+
+    def _demander(self, boite):
+        boite.exec()
+        return boite.clickedButton()
 
     def scan_actif(self) -> Scan:
         if isinstance(self.selection, Scan):
@@ -1165,8 +1290,72 @@ class Fenetre(QMainWindow):
         self.proteger(self._finir_calage, points)
         self.activer("selection")
 
+    def echelle_de_la_vue(self):
+        """Depuis une planche : deux clics sur la barre dessinée, et l'échelle de la vue devient juste."""
+        c = self.feuille
+        v = c.vue_active() or c.objet()
+        ids = [e.id for e in op.visibles(self.projet, v)]
+        if not ids:
+            raise ValueError("Cette vue est vide.")
+        barre = self._barre_dessinee(ids)
+        d = dlg.Dialogue(self, "Régler l'échelle", "Indiquer la longueur écrite sur la barre d'échelle du plan, puis "
+                         "cliquer ses deux bouts dans la vue (molette pour zoomer). La feuille garde son aspect : "
+                         "l'échelle annoncée et la barre deviennent justes.")
+        lon = dlg.nombre_champ(barre[2] if barre else 100, .1, 1e6, 1, " m")
+        d.form.addRow("Longueur de la barre", lon)
+        if d.ok():
+            c.activer_vue(v)
+            self._calage = (None, ("vue", v.id, ids, lon.value()))
+            c.choisir_outil("points_scan", nb_points=2)
+            self.statusBar().showMessage(f"Cliquer les deux bouts de la barre de {lon.value():g} m.")
+
+    def _barre_dessinee(self, ids):
+        """Barre d'échelle reconnue parmi ces éléments : (bout, bout, mètres), ou None."""
+        from .. import vectoriser as vec
+        ids, traits = set(ids), []
+        for e in self.projet.elements:
+            if e.id in ids:
+                texte = e.genre == "texte"
+                h = e.hauteur or .1
+                traits.append(vec.Trait([(x, -y) for x, y in e.points], "texte" if texte else "trait", texte=e.texte if
+                                        texte else "", angle=e.angle, hauteur=h,
+                                        etendue=rendu.largeur_texte(e.texte, h) if texte else 0))
+        b = vec.trouver_barre(traits)
+        return ((b[0][0], -b[0][1]), (b[1][0], -b[1][1]), b[2]) if b else None
+
+    def _taille_reelle(self, ids, k, nom):
+        """Un scan seul dans son espace se recale ; un dessin mêlé à d'autres part d'abord dans le sien."""
+        p, ids = self.projet, set(ids)
+        els = [e for e in p.elements if e.id in ids]
+        # prendre tout le dessin de ces scans, même ce qui dépasse de la vue, s'il n'a pas d'encadré à part
+        scans = {e.scan for e in els}
+        if len(scans) == 1 and "" not in scans and not any(e.groupe for e in p.elements if e.scan in scans):
+            ids |= {e.id for e in p.elements if e.scan in scans and e.cadre == els[0].cadre}
+            s = next((s for s in p.scans if s.id in scans), None)
+            if s and all(e.id in ids for e in p.elements if e.cadre == s.cadre):  # seul dans son espace : il y reste
+                op.recaler(p, s.id, tuple(x * k for x in s.transfo))
+                return s.cadre
+        return op.donner_taille_reelle(p, ids, k, nom)
+
     def _finir_calage(self, points):
         scan, methode = self._calage
+        if methode[0] == "vue":
+            _, vue, ids, metres = methode
+            mesure = math.dist(*points)
+            if mesure < 1e-6:
+                raise ValueError("Les deux points sont confondus.")
+            p = self.projet
+            v = next(v for _, v in p.toutes_vues() if v.id == vue)
+            p.memoriser()
+            self._taille_reelle(ids, metres / mesure, p.nom_detail(v) or v.titre or "Dessin")
+            self.feuille.desactiver()
+            self.feuille.quoi = vue
+            self.selection = None
+            self.actualiser()
+            v = self.feuille.objet()
+            self.montrer_proprietes(v)
+            self.statusBar().showMessage(f"Échelle réglée : 1:{rendu.nombre_echelle(v.echelle)}.")
+            return
         if methode[0] == "dessin":
             _, ids, metres, nom = methode
             mesure = math.dist(*points)
@@ -1190,7 +1379,7 @@ class Fenetre(QMainWindow):
                 return
             t, ecart = op.caler_par_points(px, d.valeurs())
         self.projet.memoriser()
-        self.projet.recaler_scan(scan.id, t)
+        op.recaler(self.projet, scan.id, t)
         n = next(s for s in self.projet.scans if s.id == scan.id)
         self.selection = n
         self.actualiser()

@@ -7,6 +7,7 @@ Toutes les coordonnées rendues sont en pixels de l'image d'origine.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 
 import cv2
@@ -841,6 +842,45 @@ def _recouvre(t, o, u, v, larg, haut):
         + np.array([math.sin(r), -math.cos(r)]) * t.hauteur / 2
     a, b = (milieu - o) @ u, (milieu - o) @ v
     return -.1 * larg < a < 1.1 * larg and -.3 * haut < b < 1.3 * haut
+
+
+def trouver_barre(traits):
+    """Barre d'échelle dessinée sur le plan : ((x0, y0), (x1, y1), mètres), ou None.
+    On part d'un texte comme « 200m » et on cherche à côté des formes plates mises bout à bout."""
+    plats = []
+    for t in traits:
+        if t.classe in ("texte", "masque") or len(t.points) < 2:
+            continue
+        p = np.array(t.points, float)
+        a, b = p.min(0), p.max(0)
+        l, h = b - a
+        if l > 2 * max(h, 1e-6):
+            plats.append((a[0], a[1], b[0], b[1]))
+    mieux = None
+    for t in traits:
+        m = re.fullmatch(r"(?:0\s*)?(\d[\d ]*(?:[.,]\d+)?)\s*(k?m)[.]?", t.texte.strip(), re.I) if t.classe == "texte" else None
+        if not m or abs(t.angle) > 10 or not t.hauteur:
+            continue
+        metres = float(m[1].replace(" ", "").replace(",", ".")) * (1000 if m[2].lower() == "km" else 1)
+        if not 1 <= metres <= 20000:
+            continue
+        h, (x, y) = t.hauteur, t.points[0]
+        fin = x + t.etendue
+        pres = [q for q in plats if q[1] < y + 3 * h and q[3] > y - 4 * h and q[3] - q[1] < 2.5 * h and q[0] < fin]
+        for graine in pres:
+            # la barre finit sous le texte, ou juste avant lui
+            if not x - 3 * h < graine[2] < fin + 1.5 * h:
+                continue
+            g, d, haut, bas = graine[0], graine[2], graine[1], graine[3]
+            change = True
+            while change:
+                change = False
+                for q in pres:
+                    if q[0] < g - 1e-9 and q[2] > g - 1.2 * h and q[1] < bas + .5 * h and q[3] > haut - .5 * h:
+                        g, haut, bas, change = q[0], min(haut, q[1]), max(bas, q[3]), True
+            if d - g > 5 * h and bas - haut < 2.5 * h and (mieux is None or d - g > mieux[0]):
+                mieux = (d - g, (float(g), float((haut + bas) / 2)), (float(d), float((haut + bas) / 2)), metres)
+    return mieux[1:] if mieux else None
 
 
 def depuis_pdf(page, gris) -> Analyse:

@@ -200,6 +200,7 @@ class Edition(Canevas):
     zone_choisie = Signal(tuple)
     cheminement = Signal(list, str, str)
     points_scan = Signal(list)
+    texte_cree = Signal()  # le panneau de droite s'ouvre sur le nouveau texte
 
 
     def __init__(self, fenetre):
@@ -207,11 +208,13 @@ class Edition(Canevas):
         self.type_outil = ""
         self.sel = set()  # ids sélectionnés
         self.entre = ""  # groupe ouvert par un double-clic
-        self.cadre_sel = None
+        self.cadre_sel = self.ligne_visee = None
         self.points, self.souris = [], None
         self.trait = None  # tracé à main levée en cours
         self.geste = None  # (nature, données, originaux)
         self.sous_clic = None  # ce que le dernier clic désignait
+        self.pts = set()  # points choisis sur la ligne sélectionnée
+        self.ici = None  # endroit du dernier clic droit
         self.nb_points = 0  # points attendus par l'outil « points_scan »
 
     # une sélection d'un seul élément s'appelle « choisi », de plusieurs « lot »
@@ -243,11 +246,15 @@ class Edition(Canevas):
 
     def _annoncer(self):
         l = self.elements_sel()
+        if {e.id for e in l} != self.sel or len(l) != 1 or max(self.pts, default=-1) >= len(l[0].points):
+            self.pts = set()
         self.sel = {e.id for e in l}
         self.selection.emit(None if not l else l[0] if len(l) == 1 else tuple(l))
         self.update()
 
     def choisir(self, ids):
+        if set(ids) != self.sel:
+            self.pts = set()
         self.sel = set(ids)
         self._annoncer()
 
@@ -282,12 +289,15 @@ class Edition(Canevas):
             r = self._boite_ecran()
             if r:
                 dessiner_poignees(qp, r, poignees(r))
-            elif len(l) == 1 and len(l[0].points) <= 400:
+            elif len(l) == 1:
                 qp.setPen(QPen(QColor(ORANGE), 1.5))
-                qp.setBrush(QColor("white"))
-                for a in l[0].points:
+                visible = QRectF(self.rect())
+                for i, a in enumerate(l[0].points):
                     a = self.pixel(a)
-                    qp.drawRect(QRectF(a.x() - 3, a.y() - 3, 6, 6))
+                    if visible.contains(a):
+                        t = 4.5 if i in self.pts else 3
+                        qp.setBrush(QColor("#d11" if i in self.pts else "white"))
+                        qp.drawRect(QRectF(a.x() - t, a.y() - t, 2 * t, 2 * t))
                 qp.setBrush(Qt.NoBrush)
         if self.cadre_sel:
             qp.setPen(QPen(QColor(ORANGE), 1, Qt.DashLine))
@@ -499,8 +509,42 @@ class Edition(Canevas):
             self.cheminement.emit(pts, d, a if a != d else "")
         self.update()
 
+    def _changer_ligne(self, nouvelles):
+        """Remplace la ligne sélectionnée par zéro, une ou plusieurs autres."""
+        e = self.element_choisi()
+        self.projet.memoriser()
+        i = self.projet.elements.index(e)
+        self.projet.elements[i:i + 1] = nouvelles
+        self.pts, self.sel = set(), {nouvelles[0].id} if nouvelles else set()
+        self.change.emit()
+        self._annoncer()
+
+    def supprimer_points(self, trou=False):
+        e = self.element_choisi()
+        if e and self.pts:
+            self._changer_ligne(op.sans_points(e, self.pts, trou))
+
+    def ajouter_point(self, p=None):
+        """Nouveau point sur la ligne sélectionnée, à l'endroit du clic droit."""
+        e, p = self.element_choisi(), p or self.ici
+        if not e or e.genre not in ("ligne", "aire") or p is None:
+            return
+        pts = e.points + ((e.points[0],) if e.ferme else ())
+        i = min(range(len(pts) - 1), key=lambda i: op.distance_segment(p, pts[i], pts[i + 1]))
+        self._changer_ligne([replace(e, points=e.points[:i + 1] + (tuple(p),) + e.points[i + 1:])])
+
+    def alleger(self):
+        """Moins de points, sans que la forme change à l'œil."""
+        e = self.element_choisi()
+        if e and len(e.points) > 2:
+            pts = tuple(op.simplifier(e.points, self.metres(1.5)))
+            if len(pts) < len(e.points) and len(pts) >= (3 if e.ferme or e.genre == "aire" else 2):
+                self._changer_ligne([replace(e, points=pts)])
+
     def supprimer(self):
-        if self.elements_sel():
+        if self.pts and self.element_choisi():
+            self.supprimer_points()
+        elif self.elements_sel():
             self.projet.memoriser()
             self.projet.elements = [e for e in self.projet.elements
                                     if e.id not in self.sel or e.cadre != self.cadre]
@@ -536,7 +580,9 @@ class Edition(Canevas):
         elif o == "texte":
             s = self.f.demander_texte()
             if s:
-                self._ajouter("texte", "texte", [p], texte=s)
+                n = self._ajouter("texte", "texte", [p], texte=s)
+                self.texte_cree.emit()
+                self.choisir({n.id})
         elif o in ("fleche", "cote"):
             self.points.append(p)
             if len(self.points) == 2:
@@ -560,7 +606,8 @@ class Edition(Canevas):
             self.selection.emit(tuple(self.elements_lot()) or None)
 
     def _menu(self, ev):
-        e = self.trouver(self.monde(ev.position()))
+        self.ici = self.monde(ev.position())
+        e = self.trouver(self.ici)
         if e and e.id not in self.sel:
             self.choisir(self._avec_groupe(e))
         if self.sel:
@@ -590,10 +637,19 @@ class Edition(Canevas):
                                             complex(*self.monde(r.center())), complex(*p)))
                 return
         e = self.element_choisi()
+        if e and ajouter and e.genre not in ("texte", "point"):  # Ctrl : choisir plusieurs points
+            i = min(range(len(e.points)), key=lambda i: math.dist(e.points[i], p))
+            if math.dist(e.points[i], p) <= self.metres(7):
+                self.pts ^= {i}
+                self._annoncer()
+                return
         if e and e.genre not in ("texte", "point") and not ajouter:
             i = min(range(len(e.points)), key=lambda i: math.dist(e.points[i], p))
             if math.dist(e.points[i], p) <= self.metres(7):
-                self._commencer("sommet", i)
+                if i not in self.pts:
+                    self.pts = {i}
+                self._annoncer()
+                self._commencer("sommet", p)
                 return
         e = self.trouver(p)
         if e:
@@ -610,9 +666,13 @@ class Edition(Canevas):
         elif r and len(self.sel) > 1 and r.contains(ecran) and not ajouter:
             self._commencer("deplacer", p)  # l'intérieur de la boîte déplace tout le lot
         else:
-            self.entre = ""
-            if not ajouter and self.sel:
-                self.choisir(())
+            # avec une ligne sélectionnée, le rectangle choisit ses points
+            ligne = e0 if (e0 := self.element_choisi()) and e0.genre not in ("texte", "point") else None
+            self.ligne_visee = (ligne, ajouter) if ligne else None
+            if not ligne:
+                self.entre = ""
+                if not ajouter and self.sel:
+                    self.choisir(())
             self.cadre_sel = [p, p]
 
     def mouseDoubleClickEvent(self, ev):
@@ -635,7 +695,11 @@ class Edition(Canevas):
         maj = bool(ev.modifiers() & Qt.ShiftModifier)
         if nature == "sommet":
             (i, o), = originaux.items()
-            self._poser({i: replace(o, points=o.points[:d] + (p,) + o.points[d + 1:])})
+            dx, dy = p[0] - d[0], p[1] - d[1]
+            if math.hypot(dx, dy) <= self.metres(3):
+                dx = dy = 0.0
+            self._poser({i: o if not dx and not dy else replace(o, points=tuple(
+                (x + dx, y + dy) if n in self.pts else (x, y) for n, (x, y) in enumerate(o.points)))})
             return
         if nature == "deplacer":
             v = complex(p[0] - d[0], p[1] - d[1])
@@ -698,6 +762,19 @@ class Edition(Canevas):
         p = self.monde(ev.position())
         if self.cadre_sel:
             a, self.cadre_sel = self.cadre_sel[0], None
+            visee, self.ligne_visee = self.ligne_visee, None
+            if visee:
+                ligne, ajouter = visee
+                z = QRectF(QPointF(*a), QPointF(*p)).normalized()
+                dedans = {i for i, (x, y) in enumerate(ligne.points)
+                          if z.left() <= x <= z.right() and z.top() <= y <= z.bottom()}
+                if dedans and max(abs(a[0] - p[0]), abs(a[1] - p[1])) > self.metres(4):
+                    self.pts = self.pts | dedans if ajouter else dedans
+                    self._annoncer()
+                    return
+                if not ajouter:  # clic ou rectangle dans le vide : on quitte la ligne
+                    self.entre = ""
+                    self.choisir(())
             if max(abs(a[0] - p[0]), abs(a[1] - p[1])) > self.metres(4):
                 z = QRectF(QPointF(*a), QPointF(*p)).normalized()
                 caches = self.caches()
@@ -942,7 +1019,7 @@ class CanevasPlanche(Edition):
             x, y = a.points[0]
             r = math.radians(a.angle)
             n = a.texte.count("\n")
-            l = rendu.largeur_texte(a.texte or "?", h)
+            l = rendu.largeur_texte(a.texte or "?", h, a.gras)
             q = [QPointF(x + s * math.cos(r) - t * math.sin(r), y + s * math.sin(r) + t * math.cos(r))
                  for s, t in ((0, -h), (l, -h), (l, n * h * 1.875 + .25 * h), (0, n * h * 1.875 + .25 * h))]
             z = QPainterPath()
@@ -1245,6 +1322,10 @@ class CanevasPlanche(Edition):
             a = Element(nouvel_id(), self.outil, self.outil, tuple(pts), "feuille", texte=s)
             self.projet.remplacer("planches", pl.id, replace(pl, annotations=pl.annotations + (a,)))
             self.change.emit()
+            if self.outil in ("texte", "fleche"):
+                self.texte_cree.emit()
+                self.quoi = a.id
+                self.selection.emit(a)
 
     def mouseMoveEvent(self, ev):
         if self.active:

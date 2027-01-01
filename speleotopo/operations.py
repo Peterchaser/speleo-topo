@@ -376,11 +376,58 @@ def separer(projet: Projet, ids, nom) -> str:
             l, h = v.dim[0] * v.echelle / 2000, v.dim[1] * v.echelle / 2000
             remplacer_vue(projet, replace(v, repere=(v.centre[0] - l, v.centre[1] - h, v.centre[0] + l,
                                                       v.centre[1] + h)))
-    projet.elements = [replace(e, cadre=cadre, releve="", scan="") if e.id in ids else e for e in projet.elements]
+    # un scan dont tout le dessin part le suit ; sinon le dessin s'en détache
+    restent = {e.scan for e in projet.elements if e.id not in ids}
+    partent = {e.scan for e in projet.elements if e.id in ids} - restent - {""}
+    projet.scans = [replace(s, cadre=cadre, releve="") if s.id in partent and s.cadre == source else s
+                    for s in projet.scans]
+    projet.elements = [replace(e, cadre=cadre, releve="", scan=e.scan if e.scan in partent else "")
+                       if e.id in ids else e for e in projet.elements]
     for _, v in projet.toutes_vues():
         if v.id in changees:
             remplacer_vue(projet, replace(v, cadre=cadre, caches=()))
     return cadre
+
+
+def vue_calee(projet: Projet, v: Vue) -> bool:
+    """Faux si la vue montre un scan dont la vraie taille est inconnue : son
+    échelle serait inventée."""
+    flous = {s.id for s in projet.scans if s.cale is False}
+    if not flous:
+        return True
+    l, h = v.dim[0] * v.echelle / 2000, v.dim[1] * v.echelle / 2000
+    caches = set(v.caches)
+    return not any(e.scan in flous and e.cadre == v.cadre and e.id not in caches
+                   and any(abs(x - v.centre[0]) <= l and abs(y - v.centre[1]) <= h for x, y in e.points[:1])
+                   for e in projet.elements)
+
+
+def recaler(projet: Projet, scan_id: str, transfo):
+    """Cale un scan. Les vues qui ne montrent que lui gardent leur aspect sur
+    les planches ; c'est l'échelle annoncée qui devient juste."""
+    s = next(s for s in projet.scans if s.id == scan_id)
+    A, B = complex(*s.transfo[:2]), complex(*s.transfo[2:])
+    C, D = complex(*transfo[:2]), complex(*transfo[2:])
+    k = C / A
+    f = lambda x, y: (k * (complex(x, y) - B) + D)
+    suivent = {v.id for _, v in projet.toutes_vues() if v.cadre == s.cadre
+               and (m := visibles(projet, v)) and all(e.scan == scan_id for e in m)}
+    projet.recaler_scan(scan_id, transfo)
+    _suivre(projet, suivent, f, abs(k))
+
+
+def _suivre(projet, suivent, f, k):
+    """Applique aux vues, et aux repères posés dessus, le changement de taille de leur dessin."""
+    for _, v in projet.toutes_vues():
+        n = v
+        if v.id in suivent:
+            c = f(*v.centre)
+            n = replace(n, centre=(c.real, c.imag), echelle=v.echelle * k)
+        if v.repere and v.parent in suivent:
+            a, b = f(*v.repere[:2]), f(*v.repere[2:])
+            n = replace(n, repere=(min(a.real, b.real), min(a.imag, b.imag), max(a.real, b.real), max(a.imag, b.imag)))
+        if n is not v:
+            remplacer_vue(projet, n)
 
 
 def remplacer_vue(projet: Projet, n: Vue):
@@ -399,18 +446,39 @@ def donner_taille_reelle(projet: Projet, ids, k: float, nom: str) -> str:
     b = boite([e for e in projet.elements if e.cadre == cadre], 200)
     c = complex((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
     A, B = complex(k), c * (1 - k)
-    f = lambda x, y: ((A * complex(x, y) + B).real, (A * complex(x, y) + B).imag)
     projet.elements = [transformer(e, A, B) if e.cadre == cadre else e for e in projet.elements]
-    cadres = {v.id: v.cadre for _, v in projet.toutes_vues()}
-    for _, v in projet.toutes_vues():
-        n = v
-        if v.cadre == cadre:
-            n = replace(n, centre=f(*v.centre), echelle=v.echelle * k)
-        if v.repere and cadres.get(v.parent) == cadre:
-            n = replace(n, repere=f(*v.repere[:2]) + f(*v.repere[2:]))
-        if n is not v:
-            remplacer_vue(projet, n)
+    for i, s in enumerate(projet.scans):
+        if s.cadre == cadre:
+            a, d = A * complex(*s.transfo[:2]), A * complex(*s.transfo[2:]) + B
+            projet.scans[i] = replace(s, transfo=(a.real, a.imag, d.real, d.imag), cale=True)
+    _suivre(projet, {v.id for _, v in projet.toutes_vues() if v.cadre == cadre}, lambda x, y: A * complex(x, y) + B, k)
     return cadre
+
+
+def sans_points(e: Element, indices, trou=False) -> list:
+    """Retire des points d'une ligne. Les voisins se rejoignent ; avec `trou`,
+    le morceau effacé laisse un vide et la ligne est coupée."""
+    indices = set(indices)
+    mini = 3 if e.genre == "aire" else 2
+    if not trou or e.genre == "aire":
+        pts = tuple(p for i, p in enumerate(e.points) if i not in indices)
+        if len(pts) < mini:
+            return []
+        return [replace(e, points=pts, ferme=e.ferme and len(pts) > 2)]
+    pts = list(enumerate(e.points))
+    if e.ferme:  # commencer juste après un trou, pour ne pas couper à l'ancien point de départ
+        d = min(indices)
+        pts = pts[d:] + pts[:d]
+    morceaux, suite = [], []
+    for i, p in pts:
+        if i in indices:
+            morceaux.append(suite)
+            suite = []
+        else:
+            suite.append(p)
+    morceaux.append(suite)
+    res = [replace(e, points=tuple(m), ferme=False) for m in morceaux if len(m) >= 2]
+    return [res[0]] + [replace(x, id=nouvel_id()) for x in res[1:]] if res else []
 
 
 def parent_par_defaut(projet: Projet, cadre, zone) -> str:

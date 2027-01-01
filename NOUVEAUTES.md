@@ -1,5 +1,11 @@
 # Nouveautés
 
+## 0.7.0
+- Échelle : la barre du plan est reconnue à l'import et cale le dessin. Un plan non calé n'affiche plus d'échelle.
+- Planche : bouton « Régler l'échelle avec la barre du plan » dans les propriétés de la vue.
+- Lignes : choisir un ou plusieurs points et les supprimer, ou couper la ligne.
+- Textes : panneau de taille (en points), gras et couleur dès qu'un texte est posé ou sélectionné.
+
 ## 0.6.1
 - Renommer un détail (F2, ou clic droit) renomme aussi sa planche, son cartouche et son repère.
 - La planche d'un détail s'appelle « Détail A : nom du détail ».

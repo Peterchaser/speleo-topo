@@ -25,7 +25,9 @@ n'envoie rien. Cela ne marche que si le dépôt est public.
 2. Le logiciel propose aussitôt de **transformer l'image en dessin** : parois, détails et écritures deviennent
    des lignes modifiables. Le cadre de la feuille est retiré ; les encadrés rouges (cartouche, vues annexes) sont
    ignorés, un clic dedans les garde. Les réglettes reprennent plus ou moins de traits pâles et de taches.
-3. Caler le scan, le dessin suit : *Scan > Caler par la barre d'échelle*, ou *sur des points connus* (grille de
+3. Le logiciel cherche la **barre d'échelle** et propose de s'en servir pour caler le plan. Tant qu'un plan n'est pas
+   calé, ses vues indiquent « Échelle à définir ». Pour le faire plus tard : bouton *Régler l'échelle avec la barre du
+   plan* (propriétés d'une vue), ou *Scan > Caler par la barre d'échelle*, ou *sur des points connus* (grille de
    coordonnées), plus précis si la photocopie est penchée.
 4. *Squelette sur scan* : cliquer les stations le long de la galerie, puis saisir les altitudes connues.
    Partir d'une station existante prolonge le réseau ; finir sur une station ferme une boucle.
@@ -71,6 +73,7 @@ Avec l'outil *Sélection*, dans le plan comme sur une planche :
 | Coin | agrandir en gardant les proportions (Maj : depuis le centre) |
 | Rond du haut | tourner (Maj : par pas de 15°) |
 | Double-clic | modifier un texte, ou entrer dans un groupe |
+| Ligne sélectionnée | cliquer un point (Ctrl : ajouter) ou tracer un rectangle autour de plusieurs ; Suppr les retire, clic droit : couper la ligne, ajouter un point |
 | B | étendre la sélection à tout le bloc |
 | Ctrl+G, Ctrl+Maj+G, Ctrl+D | grouper, dégrouper, dupliquer |
 | Clic droit | menu |

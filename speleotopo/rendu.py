@@ -329,7 +329,7 @@ def contour_texte(e: Element, echelle):
     m = echelle / 1000
     h = e.hauteur or 2.4 * e.taille * m
     lignes = (e.texte or "?").split("\n")
-    l, bas = largeur_texte(e.texte or "?", h), -(len(lignes) - 1) * h * 135 / 72 - .25 * h
+    l, bas = largeur_texte(e.texte or "?", h, e.gras), -(len(lignes) - 1) * h * 135 / 72 - .25 * h
     a = math.radians(e.angle)
     u, v = (math.cos(a), -math.sin(a)), (math.sin(a), math.cos(a))
     x, y = e.points[0]
@@ -356,7 +356,7 @@ def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = 
         return g if ancre == "g" else g + w
     if e.genre == "texte":
         x, y = mm[0]
-        pt.texte(rentrer(x) if not e.angle else x, y, e.texte or "?", h, e.couleur or NOIR, angle=e.angle, halo=not _claire(e.couleur))
+        pt.texte(rentrer(x) if not e.angle else x, y, e.texte or "?", h, e.couleur or NOIR, gras=e.gras, angle=e.angle, halo=not _claire(e.couleur))
     elif e.genre == "fleche" and len(mm) > 1:  # points : bout de la flèche, puis texte
         bout, pied = mm[0], mm[1]
         pt.fleche(pied, bout)
@@ -569,6 +569,8 @@ def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mi
     L, H = taille_feuille(pl)
     numeros = {v.id: i + 1 for i, p in enumerate(projet.planches) for v in p.vues}
     reperes = projet.reperes_details()
+    from .operations import vue_calee
+    floues = {v.id for v in pl.vues if not vue_calee(projet, v)}
     for v in pl.vues:
         r = rect_vue(v)
         qp.save()
@@ -582,13 +584,13 @@ def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mi
         qp.restore()
         if v.id in reperes:
             v = replace(v, titre=projet.nom_detail(v))
-        _habillage_vue(pt, v, r, reperes.get(v.id), numeros.get(v.parent), deco)
+        _habillage_vue(pt, v, r, reperes.get(v.id), numeros.get(v.parent), deco, v.id not in floues)
     for e in pl.annotations:
         _annotation(pt, e, e.points)
     if pl.legende:
         _legende(pt, projet, pl, deco)
     _cadre_feuille(pt, L, H)
-    _cartouche(pt, projet, pl, L, H)
+    _cartouche(pt, projet, pl, L, H, floues)
     return boites
 
 
@@ -601,14 +603,14 @@ def _renvoi(pt, z: QRectF, lettre, feuille, limite, nom=""):
     pt.texte(x, y, s, 2.4, BLEU, gras=True, halo=True)
 
 
-def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent, deco):
+def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent, deco, calee=True):
     if lettre:
         pt.rect(r, BLEU, .35)
     y = r.bottom() + 4.5
     titre = f"DÉTAIL {lettre}" + (f" : {v.titre}" if v.titre else "") if lettre else v.titre
     x0 = r.left()
     saut = largeur_texte(titre, 3.2, True) + 3 if titre else 0
-    info = f"Éch. 1:{nombre_echelle(v.echelle)}"
+    info = f"Éch. 1:{nombre_echelle(v.echelle)}" if calee else "Échelle à définir"
     if feuille_parent:
         info += f"  (repéré feuille {feuille_parent})"
     elif v.cadre == "projection":
@@ -619,16 +621,21 @@ def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent, deco):
             pt.texte(x0, y, titre, 3.2, gras=True)
         pt.texte(x0 + saut, y, info, 2.4)
     deco("titre:" + v.id, QRectF(x0, y - 3.4, saut + largeur_texte(info, 2.4), 4.4), bandeau)
-    # la barre se déplace mais ne s'agrandit pas : elle deviendrait fausse
-    m, l = _longueur_barre(v.echelle, r.width())
-    lb = l + largeur_texte(f"{nombre(m)} m", 2.2) + largeur_texte("0", 2.2) + 2.5
     fin = x0 + saut + largeur_texte(info, 2.4)
-    yb = y if r.right() - lb > fin + 3 else y + 4.5  # sous le titre s'il n'y a pas la place à côté
-    deco("echelle:" + v.id, QRectF(r.right() - lb, yb - 2.6, lb, 3.4),
-         lambda: _barre_echelle(pt, r.right(), yb, v.echelle, r.width()))
+    if calee:
+        _deco_barre(pt, v, r, y, fin, deco)
     if est_plan(v.cadre):
         deco("nord:" + v.id, QRectF(r.right() - 8.6, r.top() + 4, 5.2, 15.4),
              lambda: _nord(pt, r.right() - 6, r.top() + 4))
+
+
+def _deco_barre(pt, v, r, y, fin, deco):
+    # la barre se déplace mais ne s'agrandit pas : elle deviendrait fausse
+    m, l = _longueur_barre(v.echelle, r.width())
+    lb = l + largeur_texte(f"{nombre(m)} m", 2.2) + largeur_texte("0", 2.2) + 2.5
+    yb = y if r.right() - lb > fin + 3 else y + 4.5  # sous le titre s'il n'y a pas la place à côté
+    deco("echelle:" + v.id, QRectF(r.right() - lb, yb - 2.6, lb, 3.4),
+         lambda: _barre_echelle(pt, r.right(), yb, v.echelle, r.width()))
 
 
 def _longueur_barre(echelle, largeur):
@@ -740,7 +747,7 @@ def _ajuste(pt, x, y, s, h, larg, **k):
     pt.texte(x, y, s, h * min(1, larg / w) if w else h, **k)
 
 
-def _cartouche(pt, projet, pl, L, H):
+def _cartouche(pt, projet, pl, L, H, floues=()):
     i, res = projet.infos, projet.reseau
     l, h = _largeur_cartouche(L), HAUT_CARTOUCHE
     x, y = L - MARGE - l, H - MARGE - h
@@ -759,11 +766,12 @@ def _cartouche(pt, projet, pl, L, H):
     _ajuste(pt, x + 3, y + 33.5, f"Topographie : {i.equipe}", 2, c1 - 6)
     _ajuste(pt, x + 3, y + 37, i.notes, 2, c1 - 6)
     ech = {v.echelle for v in pl.vues}
+    libelle = ("à définir" if floues else f"1:{nombre_echelle(ech.pop())}" if len(ech) == 1 else "voir les vues")
     num = next((n + 1 for n, q in enumerate(projet.planches) if q.id == pl.id), 1)
     cases = [(c1, c2, 0, "Développement", i.developpement or (f"{nombre(round(res.developpement))} m" if res.pos else "non mesuré")),
              (c2, l, 0, "Dénivelé", i.denivele or (f"{nombre(round(res.denivele))} m" if res.pos else "non mesuré")),
              (c1, c2, 10.5, "Dessin", i.dessin), (c2, l, 10.5, "Date", i.dates),
-             (c1, c2, 21, "Échelle", f"1:{nombre_echelle(ech.pop())}" if len(ech) == 1 else "voir les vues"),
+             (c1, c2, 21, "Échelle", libelle),
              (c2, l, 21, "Format", pl.format),
              (c1, c2, 31.5, "Logiciel", f"SpéléoTopo {__version__}"),
              (c2, l, 31.5, "Feuille", f"{num} / {max(1, len(projet.planches))}")]

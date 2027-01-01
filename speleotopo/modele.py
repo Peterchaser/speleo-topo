@@ -101,6 +101,7 @@ class Element:
     origine: str = ""  # nom du symbole dans TopoDroid
     couleur: str = ""  # vide = celle du type
     trait: float = 0.0  # épaisseur en mètres sur le terrain ; 0 = celle du type
+    gras: bool = False
     hauteur: float = 0.0  # texte : hauteur des majuscules en mètres ; 0 = taille fixe sur le papier
     groupe: str = ""  # éléments sélectionnés et déplacés ensemble
     scan: str = ""  # scan dont l'élément a été tiré : il suit son calage
@@ -119,6 +120,7 @@ class Scan:
     visible: bool = True
     source: str = ""  # PDF d'origine, pour relire ses tracés exacts
     page: int = 0
+    cale: bool | None = None  # à sa vraie échelle ? None : projet d'avant la 0.7, à déterminer
 
 
 @dataclass(frozen=True)
@@ -391,7 +393,7 @@ class Projet:
         A, B = complex(*s.transfo[:2]), complex(*s.transfo[2:])
         C, D = complex(*transfo[:2]), complex(*transfo[2:])
         k = C / A
-        self.remplacer("scans", id_, replace(s, transfo=tuple(transfo)))
+        self.remplacer("scans", id_, replace(s, transfo=tuple(transfo), cale=True))
         for i, e in enumerate(self.elements):
             if e.scan == id_:
                 z = [k * (complex(*p) - B) + D for p in e.points]

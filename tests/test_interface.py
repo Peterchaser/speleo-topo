@@ -21,6 +21,7 @@ def f(app, monkeypatch):
     for n in ("warning", "critical"):
         monkeypatch.setattr(QMessageBox, n, lambda *a: erreurs.append(a[-1]))
     monkeypatch.setattr(QMessageBox, "information", lambda *a: None)
+    monkeypatch.setattr(Fenetre, "_demander", lambda self, b: None)  # « Plus tard »
     w = Fenetre()
     w.resize(*map(int, os.environ.get("TAILLE", "1400x880").split("x")))
     w.erreurs = erreurs
