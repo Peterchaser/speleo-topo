@@ -1,4 +1,6 @@
 """Pilote la vraie fenêtre, à la souris et au clavier."""
+import os
+
 import pytest
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
@@ -20,6 +22,7 @@ def f(app, monkeypatch):
         monkeypatch.setattr(QMessageBox, n, lambda *a: erreurs.append(a[-1]))
     monkeypatch.setattr(QMessageBox, "information", lambda *a: None)
     w = Fenetre()
+    w.resize(*map(int, os.environ.get("TAILLE", "1400x880").split("x")))
     w.erreurs = erreurs
     w.show()
     app.processEvents()
@@ -168,7 +171,7 @@ def test_scan_vectorise_selection_et_calage(f, tmp_path, monkeypatch):
     m, s = f.modele, f.projet.scans[0]
     # rectangle autour des écritures, puis suppression
     f.activer("selection")
-    a, b = (m.pixel(op.pixel_vers_monde(s, q)) for q in ((680, 300), (960, 360)))
+    a, b = (m.pixel(op.pixel_vers_monde(s, q)) for q in ((640, 240), (960, 372)))
     glisser(m, [a, (a + b) / 2, b])
     nb = len(f.selection)
     assert nb >= 6 and {e.type for e in f.selection} == {"ecriture"}
@@ -176,7 +179,7 @@ def test_scan_vectorise_selection_et_calage(f, tmp_path, monkeypatch):
     QTest.keyClick(m, Qt.Key_Delete)
     assert len(f.projet.elements) == n - nb
     # changer le type de plusieurs éléments à la fois
-    a, b = (m.pixel(op.pixel_vers_monde(s, q)) for q in ((880, 440), (960, 720)))
+    a, b = (m.pixel(op.pixel_vers_monde(s, q)) for q in ((875, 290), (960, 900)))
     glisser(m, [a, (a + b) / 2, b])
     ids = {e.id for e in f.selection}
     f._modifier_lot("releve", "")
