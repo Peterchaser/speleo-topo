@@ -1,5 +1,11 @@
 # Nouveautés
 
+## 0.9.0
+- Textes, symboles et remplissages gardent sur les planches la même taille, par rapport au dessin, que dans l'espace de dessin.
+- « Régler l'échelle » ne rend plus les textes énormes ; les projets déjà touchés se corrigent à l'ouverture.
+- Double-clic sur Texte : l'outil reste actif jusqu'à Échap.
+- Paroi présumée : pointillés plus courts.
+
 ## 0.8.0
 - Texte sur courbe : lettres réparties régulièrement le long d'une ligne.
 - Boîte de texte : Entrée valide, Maj + Entrée va à la ligne.

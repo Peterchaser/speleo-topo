@@ -244,7 +244,7 @@ def test_nouveau_texte_ouvre_le_panneau_de_taille(f, app):  # noqa: F811
     taille(f).editingFinished.emit()
     app.processEvents()
     a, b = f.projet.elements[-2:]
-    assert 2.4 * a.taille == pytest.approx(12 * CAPITALE)
+    assert a.hauteur == pytest.approx(b.hauteur)
     assert b.hauteur * 1000 / f.modele.echelle == pytest.approx(12 * CAPITALE)
 
 

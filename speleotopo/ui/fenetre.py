@@ -7,7 +7,7 @@ import sys
 import traceback
 from dataclasses import replace
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QRectF, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QHBoxLayout, QDockWidget, QFileDialog, QFormLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
@@ -52,6 +52,7 @@ class Fenetre(QMainWindow):
         self.projet = Projet()
         self.selection = None
         self.presse = None  # presse-papiers : ("elements", liste, coupé) ou ("vue", vue, coupé) ou ("note", élément)
+        self.garder = False  # outil gardé par un double-clic sur son bouton
         self.detail_attente = None  # détail dont il reste à tracer la zone
         self.pos_texte = QLabel()
         self.modele = CanevasModele(self)
@@ -67,7 +68,7 @@ class Fenetre(QMainWindow):
             c.change.connect(self.actualiser)
             c.fin_outil.connect(lambda: self.activer("selection"))
         for c in (self.modele, self.feuille):
-            c.texte_cree.connect(lambda: self.activer("selection"))
+            c.texte_cree.connect(lambda: self.garder or self.activer("selection"))
         self.feuille.points_scan.connect(self.fin_points_scan)
         self.modele.zone_choisie.connect(self.detail_depuis_modele)
         self.modele.cheminement.connect(self.fin_cheminement)
@@ -280,22 +281,37 @@ class Fenetre(QMainWindow):
                                      ("cote", "Cote", "C"), ("zone", "Détail", ""),
                                      ("cheminement", "Squelette sur scan", "")):
             a = QAction(texte, self, checkable=True)
-            a.setToolTip(f"{texte} ({touche})" if touche and touche != "Escape" else texte)
+            a.setToolTip((f"{texte} ({touche})" if touche and touche != "Escape" else texte)
+                         + ("\nDouble-clic : garder l'outil (Échap pour arrêter)" if outil in ("texte", "courbe", "fleche") else ""))
             if touche and touche != "Escape":
                 a.setShortcut(touche)
             a.triggered.connect(lambda _, o=outil: self.activer(o))
             g.addAction(a)
             t.addAction(a)
             self.boutons[outil] = a
+            b_ = t.widgetForAction(a)
+            b_.setProperty("outil", outil)
+            b_.installEventFilter(self)
         t.addSeparator()
         t.addWidget(QLabel(" Échelle de dessin "))
         self.ech = QComboBox()
         for e in rendu.ECHELLES[:13]:
             self.ech.addItem(f"1:{rendu.nombre(e)}", float(e))
         self.ech.setCurrentIndex(2)
-        self.ech.setToolTip("Taille des symboles et textes à l'écran. Choisir l'échelle prévue pour la planche.")
+        self.ech.setToolTip("Taille des prochains textes et symboles de cet espace de dessin. Ceux déjà posés ne changent pas.")
         self.ech.currentIndexChanged.connect(lambda _: self.modele.choisir_echelle(self.ech.currentData()))
         t.addWidget(self.ech)
+
+    def _montrer_echelle(self):
+        e, l = self.modele.echelle, self.ech
+        l.blockSignals(True)
+        while l.count() > 13:
+            l.removeItem(13)
+        i = next((i for i in range(13) if abs(l.itemData(i) / e - 1) < 1e-6), 13)
+        if i == 13:  # espace mis à sa vraie échelle
+            l.addItem(f"1:{rendu.nombre_echelle(e)}", e)
+        l.setCurrentIndex(i)
+        l.blockSignals(False)
 
     # --- outils généraux ---
     def proteger(self, f, *a):
@@ -384,7 +400,14 @@ class Fenetre(QMainWindow):
     def canevas(self):
         return self.pile.currentWidget()
 
-    def activer(self, outil, type_=""):
+    def eventFilter(self, o, ev):
+        if ev.type() == QEvent.MouseButtonDblClick and ev.button() == Qt.LeftButton and o.property("outil"):
+            self.activer(o.property("outil"), garder=True)
+            return True  # sinon le bouton rappellerait activer() sans garder l'outil
+        return super().eventFilter(o, ev)
+
+    def activer(self, outil, type_="", garder=False):
+        self.garder = garder and outil != "selection"
         if outil != "zone":
             self.detail_attente = None
         if outil in self.listes:
@@ -402,10 +425,13 @@ class Fenetre(QMainWindow):
         self.boutons[outil].setChecked(True)
         self.canevas().choisir_outil(outil, type_)
         self.canevas().setFocus()
+        if self.garder:
+            self.statusBar().showMessage("Outil gardé : il reste actif après chaque pose. Échap pour arrêter.")
 
     def montrer_modele(self, cadre):
         self.pile.setCurrentWidget(self.modele)
         self.modele.choisir_cadre(cadre)
+        self._montrer_echelle()
 
     def montrer_planche(self, id_):
         self.pile.setCurrentWidget(self.feuille)
@@ -685,6 +711,7 @@ class Fenetre(QMainWindow):
 
     def actualiser(self):
         self._montrer_epaisseur()
+        self._montrer_echelle()
         p = self.projet
         if self.canevas() is self.feuille and not self.feuille.planche():
             self.pile.setCurrentWidget(self.modele)
@@ -978,7 +1005,8 @@ class Fenetre(QMainWindow):
     def _corps(self, f, textes):
         """Taille des lettres en points, comme dans un traitement de texte, sur le papier."""
         e = textes[0]
-        mm = e.hauteur * 1000 / self.canevas().echelle if e.hauteur else 2.4 * e.taille
+        note = e.cadre == "feuille"
+        mm = 2.4 * e.taille if note else rendu.hauteur_monde(e) * 1000 / self.canevas().echelle
         s = dlg.nombre_champ(round(mm / CAPITALE, 1), .5, 500, 1, " pt")
         s.setToolTip("À l'échelle de la vue active, ou à l'échelle de dessin dans le plan.")
 
@@ -990,7 +1018,7 @@ class Fenetre(QMainWindow):
             agrandi = lambda x: replace(x, taille=x.taille * k) if not x.hauteur else replace(x, hauteur=x.hauteur * k)
             if len(textes) > 1:  # même taille pour tous
                 h = pt * CAPITALE * self.canevas().echelle / 1000
-                agrandi = lambda x: replace(x, taille=pt * CAPITALE / 2.4) if not x.hauteur else replace(x, hauteur=h)
+                agrandi = lambda x: replace(x, hauteur=h)
             self.projet.memoriser()
             if e.cadre == "feuille":
                 n = agrandi(e)

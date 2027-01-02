@@ -61,7 +61,7 @@ POINTS = {
 #   triangles, fleche, sautes
 LIGNES = {
     "paroi": ("Paroi", NOIR, .45, "plein", ""),
-    "paroi_presumee": ("Paroi présumée", NOIR, .35, "tirets", ""),
+    "paroi_presumee": ("Paroi présumée", NOIR, .35, "tirets courts", ""),
     "paroi_inferieure": ("Galerie sous-jacente", NOIR, .25, "points", ""),
     "trait": ("Trait fin", NOIR, .18, "plein", ""),
     "paroi_blocs": ("Paroi de blocs", NOIR, .4, "plein", "s:bloc"),

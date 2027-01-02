@@ -6,7 +6,7 @@ import math
 from dataclasses import replace
 
 from . import rendu, reseau
-from .modele import (COUPE, PLAN, Element, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, est_plan, nom_cadre,
+from .modele import (COUPE, ECHELLE_TAILLES, PLAN, Element, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, est_plan, nom_cadre,
                      nouvel_id, redresser)
 
 
@@ -86,7 +86,7 @@ def transformer(e: Element, A: complex, B: complex, y_bas=False) -> Element:
     if abs(k - 1) > 1e-12:
         plus |= {"trait": e.trait * k, "hauteur": e.hauteur * k}
         if e.genre != "ligne" and not e.hauteur:
-            plus["taille"] = min(max(e.taille * k, .05), 200)
+            plus["taille"] = e.taille * k
     return replace(e, points=tuple((c.real, c.imag) for c in z), **plus)
 
 
@@ -94,9 +94,9 @@ def boite(elements, echelle):
     """(xmin, ymin, xmax, ymax) en mètres, textes et symboles compris."""
     xs, ys = [], []
     for e in elements:
-        pts = rendu.contour_texte(e, echelle) if e.genre == "texte" else e.points
+        pts = rendu.contour_texte(e) if e.genre == "texte" else e.points
         if e.genre == "point":
-            r = 1.5 * e.taille * echelle / 1000
+            r = 1.5 * max(e.taille * ECHELLE_TAILLES, rendu.LISIBLE * echelle) / 1000
             (x, y), pts = e.points[0], ()
             xs += (x - r, x + r)
             ys += (y - r, y + r)
@@ -383,6 +383,8 @@ def separer(projet: Projet, ids, nom) -> str:
                     for s in projet.scans]
     projet.elements = [replace(e, cadre=cadre, releve="", scan=e.scan if e.scan in partent else "")
                        if e.id in ids else e for e in projet.elements]
+    if source in projet.echelles:
+        projet.echelles[cadre] = projet.echelles[source]
     for _, v in projet.toutes_vues():
         if v.id in changees:
             remplacer_vue(projet, replace(v, cadre=cadre, caches=()))
@@ -412,6 +414,8 @@ def recaler(projet: Projet, scan_id: str, transfo):
     f = lambda x, y: (k * (complex(x, y) - B) + D)
     suivent = {v.id for _, v in projet.toutes_vues() if v.cadre == s.cadre
                and (m := visibles(projet, v)) and all(e.scan == scan_id for e in m)}
+    if all(e.scan == scan_id for e in projet.elements if e.cadre == s.cadre):  # les textes à venir suivent aussi
+        projet.echelles[s.cadre] = projet.echelle_dessin(s.cadre) * abs(k)
     projet.recaler_scan(scan_id, transfo)
     _suivre(projet, suivent, f, abs(k))
 
@@ -446,6 +450,7 @@ def donner_taille_reelle(projet: Projet, ids, k: float, nom: str) -> str:
     b = boite([e for e in projet.elements if e.cadre == cadre], 200)
     c = complex((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
     A, B = complex(k), c * (1 - k)
+    projet.echelles[cadre] = projet.echelle_dessin(cadre) * k
     projet.elements = [transformer(e, A, B) if e.cadre == cadre else e for e in projet.elements]
     for i, s in enumerate(projet.scans):
         if s.cadre == cadre:

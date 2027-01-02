@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from . import reseau
 
 VERSION_FICHIER = 1
+ECHELLE_TAILLES = 200.0  # dans un dessin, une taille de 1 est celle du papier au 1:200 ; elle suit ensuite le dessin
 PLAN, COUPE = "plan", "coupe"
 
 
@@ -105,7 +106,7 @@ class Element:
     gras: bool = False
     serre: bool = False  # texte sur une courbe : espacement normal au lieu de s'étaler sur toute la courbe
     libre: bool = False  # remplissage qui ne s'arrête pas aux parois
-    hauteur: float = 0.0  # texte : hauteur des majuscules en mètres ; 0 = taille fixe sur le papier
+    hauteur: float = 0.0  # texte : hauteur des majuscules en mètres ; 0 = d'après `taille`
     groupe: str = ""  # éléments sélectionnés et déplacés ensemble
     scan: str = ""  # scan dont l'élément a été tiré : il suit son calage
 
@@ -227,11 +228,12 @@ class Projet:
         self._annuler: list = []
         self._refaire: list = []
         self.reseau = reseau.calculer([], [], [])
+        self.echelles: dict[str, float] = {}  # échelle de dessin de chaque espace : taille des nouveaux textes
         self.styles: dict[str, float] = {}  # épaisseur (mm) choisie pour toutes les lignes d'un type
 
     # --- historique -------------------------------------------------------
     def _etat(self):
-        return (self.infos, {n: list(getattr(self, n)) for n in LISTES}, self.reseau, dict(self.styles))
+        return (self.infos, {n: list(getattr(self, n)) for n in LISTES}, self.reseau, dict(self.styles), dict(self.echelles))
 
     def _appliquer(self, etat):
         self.infos = etat[0]
@@ -239,6 +241,7 @@ class Projet:
             setattr(self, n, list(v))
         self.reseau = etat[2]
         self.styles = dict(etat[3])
+        self.echelles = dict(etat[4])
         self.modifie = True
 
     def memoriser(self):
@@ -270,6 +273,20 @@ class Projet:
         """Plan, coupe, puis les sections rencontrées."""
         autres = sorted({e.cadre for e in self.elements} | {s.cadre for s in self.scans})
         return [PLAN, COUPE] + [c for c in autres if c not in (PLAN, COUPE)]
+
+    def echelle_dessin(self, cadre: str) -> float:
+        return self.echelles.get(cadre, ECHELLE_TAILLES)
+
+    def _deduire_echelles(self):
+        """Projets d'avant la 0.9 : un dessin déjà mis à sa vraie échelle a des textes agrandis d'autant."""
+        tailles: dict[str, list] = {}
+        for e in self.elements:
+            if e.genre in ("texte", "fleche", "aire", "point") and not e.hauteur and not e.scan:
+                tailles.setdefault(e.cadre, []).append(e.taille)
+        for cadre, l in tailles.items():
+            m = sorted(l)[len(l) // 2]
+            if not .5 < m < 2:
+                self.echelles[cadre] = ECHELLE_TAILLES * m
 
     def cadre_libre(self, nom: str, modele: str = PLAN) -> str:
         """Nom d'un nouvel espace de dessin, du même genre (plan ou coupe) que `modele`."""
@@ -436,7 +453,7 @@ class Projet:
     # --- fichier ------------------------------------------------------------
     def enregistrer(self, chemin: str, copie: bool = False):
         d = {"format": "speleotopo", "version": VERSION_FICHIER, "infos": asdict(self.infos),
-             "styles": self.styles}
+             "styles": self.styles, "echelles": self.echelles}
         for n in LISTES:
             d[n] = [asdict(o) for o in getattr(self, n)]
         utiles = {n for s in self.scans for n in (s.image, s.source) if n}
@@ -471,6 +488,10 @@ class Projet:
             setattr(p, n, [_depuis(c, o) for o in d.get(n, [])])
         p.images = images
         p.styles = {str(k): float(v) for k, v in d.get("styles", {}).items()}
+        if "echelles" in d:
+            p.echelles = {str(k): float(v) for k, v in d["echelles"].items()}
+        else:
+            p._deduire_echelles()
         p.reseau = reseau.calculer(p.releves, p.liens, p.fixes)
         p.chemin = chemin
         return p

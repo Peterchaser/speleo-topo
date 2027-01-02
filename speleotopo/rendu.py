@@ -15,7 +15,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPageLa
                            QPainterPath, QPdfWriter, QPen, QPolygonF, QTransform)
 
 from . import __version__
-from .modele import COUPE, Element, Planche, Projet, Vue, est_plan, sur_courbe
+from .modele import COUPE, ECHELLE_TAILLES, Element, Planche, Projet, Vue, est_plan, sur_courbe
 from .remplissage import PAROIS, limiter
 from .symboles import AIRES, BLEU, COULEURS_TD, INVERSES, LIGNES, NOIR, POINTS, ROUGE, SANS_LEGENDE, TABLES
 
@@ -148,7 +148,7 @@ class Peintre:
         pen = QPen(self.couleur(couleur), ep, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         if style != "plein":
             pen.setCapStyle(Qt.FlatCap)
-            m = (1.6, 0.9) if style == "tirets" else (0.35, 0.6)
+            m = {"tirets": (1.6, .9), "tirets courts": (1.0, .6)}.get(style, (.35, .6))
             pen.setDashPattern([m[0] / ep, m[1] / ep])
         return pen
 
@@ -278,8 +278,8 @@ def _ligne(pt: Peintre, e: Element, path, mm, k=0.0):
     pt.tracer(p, couleur, .15)
 
 
-def _aire(pt: Peintre, e: Element, path, clip: QRectF, geo=None):
-    """`geo` : la même forme que `path`, en shapely, quand elle est déjà connue."""
+def _aire(pt: Peintre, e: Element, path, clip: QRectF, geo=None, f=1.0):
+    """`f` : agrandissement des motifs, qui suivent le dessin. `geo` : la même forme que `path`, en shapely, quand elle est déjà connue."""
     _, couleur, motif = AIRES.get(e.type, AIRES["autre"])
     couleur = e.couleur or couleur
     b = path.boundingRect()
@@ -298,7 +298,7 @@ def _aire(pt: Peintre, e: Element, path, clip: QRectF, geo=None):
         qp.setClipPath(path, Qt.IntersectClip)
         pt.tracer(path, couleur, 0, fond="#e8f1f9")
         p = QPainterPath()
-        pas = 1.2
+        pas = 1.2 * max(e.taille * f, .5)
         # grille absolue (par rapport à l'aire) : stable quand on se déplace
         y = b.top() + math.floor((vis.top() - b.top()) / pas) * pas
         while y < vis.bottom():
@@ -311,12 +311,14 @@ def _aire(pt: Peintre, e: Element, path, clip: QRectF, geo=None):
                 p.moveTo(x, vis.top())
                 p.lineTo(x, vis.bottom())
                 x += pas
-        pt.tracer(p, couleur, .1)
+        pt.tracer(p, couleur, .1 * min(1.0, pas / 1.2))
         qp.restore()
         pt.tracer(path, couleur, .15)
         return
-    _semer(pt, e, geo if geo is not None else _forme(path), motif, couleur, b, vis)
+    _semer(pt, e, geo if geo is not None else _forme(path), motif, couleur, b, vis, f)
 
+
+LISIBLE = .35  # un symbole n'est jamais réduit davantage sur le papier
 
 # motif : (pas de la grille, rayon du symbole, tailles essayées du plus grand au plus petit), en mm
 _SEMIS = {"eboulis": (3.2, 1.75, (.9, .65, .45)), "galets": (2.0, .62, (1.25, .9, .6, .4)),
@@ -324,16 +326,18 @@ _SEMIS = {"eboulis": (3.2, 1.75, (.9, .65, .45)), "galets": (2.0, .62, (1.25, .9
           "neige": (3.0, 1.15, (1.0, .6)), "glace": (3.0, 1.2, (1.0, .6))}
 
 
-def _semer(pt: Peintre, e: Element, geo, motif, couleur, b: QRectF, vis: QRectF):
+def _semer(pt: Peintre, e: Element, geo, motif, couleur, b: QRectF, vis: QRectF, f=1.0):
     """Répand les symboles d'un remplissage. Chacun tient en entier dans la
     forme : près d'une paroi il est plus petit, ou absent."""
-    g = min(max(e.taille, .2), 10.0)
+    if geo.is_empty:
+        return
     pas, rayon, tailles = _SEMIS[motif]
+    # jamais plus fin que lisible, ni plus de grains que le regard n'en distingue
+    g = max(e.taille * f, LISIBLE, math.sqrt(vis.width() * vis.height() / 25000) / pas)
+    trait = min(1.0, g)
     pas, rayon = pas * g, rayon * g
     i0, i1 = int((vis.left() - b.left()) // pas), int((vis.right() - b.left()) // pas)
     j0, j1 = int((vis.top() - b.top()) // pas), int((vis.bottom() - b.top()) // pas)
-    if (i1 - i0 + 1) * (j1 - j0 + 1) > 60000 or geo.is_empty:
-        return
     fixe = motif in ("argile", "coulee", "neige", "glace")
     gigue = .35 if motif in ("sable", "galets") else .14
     points = []
@@ -346,7 +350,8 @@ def _semer(pt: Peintre, e: Element, geo, motif, couleur, b: QRectF, vis: QRectF)
     xs, ys = [q[0] for q in points], [q[1] for q in points]
     place = [0.0] * len(points)
     for t in reversed(tailles):  # du plus petit au plus grand : la dernière taille qui tient l'emporte
-        dedans = geo.buffer(-(rayon * t + .3))  # .3 mm : demi-épaisseur de la paroi, et un filet de blanc
+        # demi-épaisseur de la paroi, et un filet de blanc
+        dedans = geo.buffer(-(rayon * t + .3 * trait))
         if dedans.is_empty:
             continue
         for n, ok in enumerate(shapely.contains_xy(dedans, xs, ys)):
@@ -354,15 +359,15 @@ def _semer(pt: Peintre, e: Element, geo, motif, couleur, b: QRectF, vis: QRectF)
                 place[n] = t
     if motif in ("sable", "galets"):  # grains isolés
         p = QPainterPath()
-        for (x, y, _, f), t in zip(points, place):
+        for (x, y, _, v), t in zip(points, place):
             if t:
-                r = rayon * t * f
+                r = rayon * t * v
                 p.addEllipse(QPointF(x, y), r, r)
-        pt.tracer(p, couleur, 0 if motif == "sable" else .18, fond=couleur if motif == "sable" else None)
+        pt.tracer(p, couleur, 0 if motif == "sable" else .18 * trait, fond=couleur if motif == "sable" else None)
         return
-    for (x, y, a, f), t in zip(points, place):
+    for (x, y, a, v), t in zip(points, place):
         if t:
-            pt.symbole(x, y, motif, a, t * f * g)
+            pt.symbole(x, y, motif, a, t * v * g)
 
 
 def _forme(path: QPainterPath):
@@ -424,13 +429,14 @@ def lettres_sur_courbe(points, lisse, texte, h, gras=False, inverse=False, serre
     return res
 
 
-def _hauteur_monde(e: Element, echelle):
-    return e.hauteur or 2.4 * e.taille * echelle / 1000
+def hauteur_monde(e: Element):
+    """Hauteur des majuscules en mètres : un texte fait partie du dessin et garde ses proportions partout."""
+    return e.hauteur or 2.4 * e.taille * ECHELLE_TAILLES / 1000
 
 
-def contour_texte(e: Element, echelle):
+def contour_texte(e: Element):
     """Contour d'un texte, en mètres : ses quatre coins, ou une bande le long de sa courbe."""
-    h = _hauteur_monde(e, echelle)
+    h = hauteur_monde(e)
     if sur_courbe(e):
         haut, bas = [], []
         for _, x, y, a, l in lettres_sur_courbe([(x, -y) for x, y in e.points], e.lisse, e.texte or "?", h, e.gras,
@@ -455,7 +461,7 @@ def _claire(couleur) -> bool:
 
 def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = None, k=0.0):
     """`bord` : sur une planche, les textes sont ramenés à l'intérieur de la vue."""
-    h = e.hauteur * k if e.hauteur and k else 2.4 * e.taille
+    h = hauteur_monde(e) * k if k else 2.4 * e.taille
     if h * 2 < pt.mini:
         return  # illisible à l'écran
 
@@ -487,7 +493,7 @@ def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = 
         ang = math.atan2(b[1] - a[1], b[0] - a[0])
         nx, ny = math.sin(ang), -math.cos(ang)
         c = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
-        long = min(2.2, d / 3)
+        long = min(2.2, d / 3, h)
         pt.fleche(c, a, long=long)
         pt.fleche(c, b, long=long)
         p = QPainterPath()
@@ -585,6 +591,7 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
     if v.dessin:
         # au 1:5000 une galerie fait moins d'un millimètre : des parois épaisses la boucheraient
         pt.finesse = max(.3, min(1.0, math.sqrt(1000 / v.echelle)))
+        f = ECHELLE_TAILLES / v.echelle
         ordre = {"aire": 0, "ligne": 1, "point": 2}
         # un dessin tiré d'un plan garde son ordre : ses masques blancs cachent ce qui est dessous
         for e, path in sorted((x for x in elements if x[0].genre in ordre),
@@ -594,9 +601,10 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
             pt.force = e.couleur or COULEURS_TD.get((e.genre, e.type))
             if e.genre == "point":
                 x, y = rep.mm(e.points[0])
-                pt.symbole(x, y, e.type, e.angle, e.taille)
+                g = max(e.taille * f, LISIBLE)
+                pt.symbole(x, y, e.type, e.angle, g)
                 if e.texte:
-                    pt.texte(x + 1.8, y + .9, e.texte, 2.2, halo=True)
+                    pt.texte(x + 1.8 * g, y + .9 * g, e.texte, 2.2 * g, halo=True)
             elif e.genre == "aire":
                 if AIRES.get(e.type, AIRES["autre"])[2] == "noir":
                     _aire(pt, e, vers_mm.map(path), clip)
@@ -604,7 +612,7 @@ def dessiner_contenu(pt: Peintre, projet: Projet, v: Vue, rep: Repere, clip: QRe
                 path, geo = cache.remplissage(projet, e)
                 if geo is not None:
                     geo = shapely.affinity.affine_transform(geo, [rep.k, 0, 0, -rep.k, vers_mm.dx(), vers_mm.dy()])
-                _aire(pt, e, vers_mm.map(path), clip, geo)
+                _aire(pt, e, vers_mm.map(path), clip, geo, f)
             else:
                 _ligne(pt, e, vers_mm.map(path), [rep.mm(p) for p in e.points], rep.k)
 

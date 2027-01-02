@@ -166,10 +166,14 @@ def test_galerie_reelle(geste, dedans, dehors):
 def test_taille_des_symboles(app):
     from speleotopo.remplissage import PAROIS
     assert "paroi" in PAROIS
-    encre = []
+    contours = []
     for t in (.5, 1.0, 2.0):
         p = Projet()
         p.elements = [el("aire", [(5, -12), (55, -12), (55, 14), (5, 14)], type="blocs", ferme=True, taille=t)]
         im, _ = image(p)
-        encre.append(sum(im.pixelColor(x, y).lightness() < 128 for x in range(0, 3200, 3) for y in range(0, 1200, 3)))
-    assert encre[0] > encre[1] > encre[2] > 0  # plus gros, donc moins de traits
+        n = 0
+        for y in range(0, 1200, 12):  # contours traversés le long de lignes horizontales
+            noir = [im.pixelColor(x, y).lightness() < 160 for x in range(3200)]
+            n += sum(v and not u for u, v in zip(noir, noir[1:]))
+        contours.append(n)
+    assert contours[0] > 1.4 * contours[1] > 1.4 * 1.4 * contours[2] > 0  # plus gros, donc moins nombreux

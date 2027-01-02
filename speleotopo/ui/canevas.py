@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QPlainTextEdit, QWidget
 
 from .. import operations as op
 from .. import rendu
-from ..modele import PLAN, Element, Vue, a_points, est_plan, nouvel_id, sur_courbe
+from ..modele import ECHELLE_TAILLES, PLAN, Element, Vue, a_points, est_plan, nouvel_id, sur_courbe
 from ..rendu import Cache, Peintre, Repere
 
 VERT = "#138a4b"
@@ -383,10 +383,10 @@ class Edition(Canevas):
             path, boite = self.cache.element(e)
             if e.genre in ("point", "texte"):
                 larg = 1.5
-                m = self.echelle / 1000
+                m = max(e.taille * ECHELLE_TAILLES, rendu.LISIBLE * self.echelle) / 1000
                 a = e.points[0]
                 if e.genre == "texte":  # boîte du texte, orientation comprise
-                    c = [QPointF(*q) for q in rendu.contour_texte(e, self.echelle)]
+                    c = [QPointF(*q) for q in rendu.contour_texte(e)]
                     z = QPainterPath()
                     z.addPolygon(c + [c[0]])
                     if z.contains(QPointF(*p)) or z.intersects(zone):
@@ -479,7 +479,7 @@ class Edition(Canevas):
         """Ouvre la saisie sur un texte, une annotation, une cote ou l'étiquette d'un symbole."""
         self.fermer_editeur()
         a = e.points[1] if e.genre == "fleche" else e.points[len(e.points) // 2 if sur_courbe(e) else 0]
-        h = (e.hauteur or 2.4 * e.taille * self.echelle / 1000) / self.metres(1)
+        h = rendu.hauteur_monde(e) / self.metres(1)
 
         def valider(t):
             o = next((x for x in self.projet.elements if x.id == e.id), None)
@@ -489,7 +489,16 @@ class Edition(Canevas):
                 self.change.emit()
         self.editeur = EditeurTexte(self, e.texte, self.pixel(a), h, valider)
 
+    def taille_neuve(self):
+        """Taille d'un nouveau texte ou symbole : celle du dessin, mais lisible sur la planche où on le pose."""
+        e = self.projet.echelle_dessin(self.cadre)
+        if self is self.f.feuille:
+            e = max(e, .4 * self.echelle)
+        return e / ECHELLE_TAILLES
+
     def _ajouter(self, genre, type_, points, **k):
+        if genre != "ligne":
+            k.setdefault("taille", self.taille_neuve())
         e = Element(nouvel_id(), genre, type_, tuple(points), self.cadre,
                     op.releve_proche(self.projet, self.cadre, points[0]), **k)
         self.projet.memoriser()
@@ -520,7 +529,7 @@ class Edition(Canevas):
         if ligne:
             self.projet.memoriser()
             n = Element(nouvel_id(), "texte", "texte", ligne.points, ligne.cadre, ligne.releve, texte=s, lisse=True,
-                        scan=ligne.scan)
+                        scan=ligne.scan, taille=self.taille_neuve())
             self.projet.remplacer("elements", ligne.id, n)
             self.change.emit()
         else:
@@ -614,6 +623,7 @@ class Edition(Canevas):
                 s = self.f.demander_texte() if o == "fleche" else ""
                 if s or (o == "cote" and math.dist(*pts) > 1e-6):
                     self._ajouter(o, o, pts, texte=s)
+                    self.texte_cree.emit()
         elif o == "points_scan":
             self.points.append(p)
             if len(self.points) >= self.nb_points:
@@ -843,10 +853,14 @@ class CanevasModele(Edition):
         super().__init__(fenetre)
         self.cadre = PLAN
         self.centre = (0.0, 0.0)
-        self.echelle = 200.0  # échelle de dessin : taille des symboles à l'écran
         self.z = 4.0
         self.topodroid = False
         self.affichage = Vue("", PLAN, (0, 0), 200, (0, 0), (0, 0), stations=True, scans=True, grille=True)
+
+    @property
+    def echelle(self):
+        """Échelle de dessin de l'espace affiché : taille des nouveaux textes et symboles."""
+        return self.projet.echelle_dessin(self.cadre)
 
     # --- vue ---
     def rep(self):
@@ -869,8 +883,8 @@ class CanevasModele(Edition):
             self.ajuster()
 
     def choisir_echelle(self, e):
-        self.z *= e / self.echelle  # même grandeur à l'écran, symboles redimensionnés
-        self.echelle = e
+        self.z *= e / self.echelle  # même grandeur à l'écran
+        self.projet.echelles[self.cadre] = float(e)
         self.update()
 
     def ajuster(self):
