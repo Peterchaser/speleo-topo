@@ -26,7 +26,9 @@ jobs:
       - name: Essai de l'exécutable
         shell: pwsh
         run: |
-          foreach ($mode in @("windows")) {
+          $echecs = 0
+          foreach ($essai in 1..5) {
+            $mode = "windows"; Remove-Item "$mode.log" -ErrorAction Ignore
             $env:QT_QPA_PLATFORM = $mode
             $p = Start-Process dist\SpeleoTopo.exe -ArgumentList "--autotest", "$mode.log" -PassThru
             $null = $p.Handle  # sans cela, ExitCode reste vide
@@ -37,8 +39,10 @@ jobs:
               Get-Process | Where-Object MainWindowTitle | Format-Table Name, MainWindowTitle | Out-String | Write-Host
               Stop-Process -Name SpeleoTopo -Force
             }
-            if ($mode -eq "windows" -and (-not $fini -or $p.ExitCode -ne 0)) { throw "Autotest en échec" }
+            Write-Host "terminé : $fini, code de sortie : $($p.ExitCode)"
+            if (-not $fini -or $p.ExitCode -ne 0) { $echecs++ }
           }
+          if ($echecs) { throw "Autotest : $echecs échec(s) sur 5" }
       - name: Essai d'une mise à jour complète
         shell: pwsh
         run: |
