@@ -5,6 +5,8 @@ import cmath
 import math
 from dataclasses import replace
 
+import shapely
+
 from . import rendu, reseau
 from .modele import (COUPE, ECHELLE_TAILLES, PLAN, Element, Fixe, Lien, Planche, Projet, Releve, Scan, Visee, Vue, cle, est_plan, nom_cadre,
                      nouvel_id, redresser)
@@ -277,6 +279,104 @@ def visibles(projet: Projet, v: Vue) -> list:
             if min(xs) <= x1 and max(xs) >= x0 and min(ys) <= y1 and max(ys) >= y0:
                 res.append(e)
     return res
+
+
+def dans_zone(projet: Projet, v: Vue, zone) -> set:
+    """Éléments visibles dont l'essentiel est dans ce rectangle (en mètres)."""
+    x0, y0, x1, y1 = zone
+    res = set()
+    for e in visibles(projet, v):
+        n = sum(x0 <= x <= x1 and y0 <= y <= y1 for x, y in e.points)
+        if n >= .8 * len(e.points):
+            res.add(e.id)
+    return res
+
+
+def _traverse(e: Element, zone) -> bool:
+    """Vrai si le tracé passe vraiment dans le rectangle, et pas seulement son encombrement."""
+    pts = e.points + ((e.points[0],) if e.ferme else ())
+    g = shapely.LineString(pts) if len(pts) > 1 else shapely.Point(pts[0])
+    return g.intersects(shapely.box(*zone))
+
+
+def _recadrer(projet: Projet, pl: Planche, v: Vue, elements) -> tuple:
+    """(vue, decor) : cadre resserré sur ces éléments, sans que rien ne bouge sur la feuille."""
+    b, r = boite(elements, v.echelle), rendu.repere_vue(v)
+    avant = rendu.rect_vue(v)
+    a, c = r.mm((b[0], b[3])), r.mm((b[2], b[1]))
+    m = 3.0  # mm de blanc autour
+    x0, y0 = max(a[0] - m, avant.left()), max(a[1] - m, avant.top())
+    x1, y1 = min(c[0] + m, avant.right()), min(c[1] + m, avant.bottom())
+    if x1 - x0 < 15:
+        x0, x1 = (x0 + x1) / 2 - 7.5, (x0 + x1) / 2 + 7.5
+    if y1 - y0 < 15:
+        y0, y1 = (y0 + y1) / 2 - 7.5, (y0 + y1) / 2 + 7.5
+    n = replace(v, centre=r.monde(((x0 + x1) / 2, (y0 + y1) / 2)), pos=(x0, y0), dim=(x1 - x0, y1 - y0))
+    # titre, barre et rose déplacés à la main restent où ils sont
+    glisse = {"titre": (avant.left() - x0, avant.bottom() - y1), "echelle": (avant.right() - x1, avant.bottom() - y1),
+              "nord": (avant.right() - x1, avant.top() - y0)}
+    decor = []
+    for nom_decor, dx, dy, grandeur in pl.decor:
+        nom, _, vue = nom_decor.partition(":")
+        g = glisse.get(nom, (0, 0)) if vue == v.id else (0, 0)
+        decor.append((nom_decor, dx + g[0], dy + g[1], grandeur))
+    return n, tuple(decor)
+
+
+def isoler(projet: Projet, vue_id: str, ids) -> str:
+    """Sort des éléments d'une vue pour les mettre dans la leur, au même endroit de
+    la feuille. Le dessin lui-même ne change pas. Renvoie l'id de la nouvelle vue."""
+    pl, v = next((p, v) for p, v in projet.toutes_vues() if v.id == vue_id)
+    vus = visibles(projet, v)
+    partent = [e for e in vus if e.id in set(ids)]
+    restent = [e for e in vus if e.id not in set(ids)]
+    if not partent:
+        raise ValueError("Aucun dessin entier dans ce rectangle. L'entourer plus largement.")
+    if not restent:
+        raise ValueError("Ce rectangle prend tout le contenu de la vue : il n'y a rien à séparer.")
+    if v.parent and not v.repere:  # le repère du détail garde sa taille sur la vue d'ensemble
+        l, h = v.dim[0] * v.echelle / 2000, v.dim[1] * v.echelle / 2000
+        v = replace(v, repere=(v.centre[0] - l, v.centre[1] - h, v.centre[0] + l, v.centre[1] + h))
+    partis = {e.id for e in partent}
+    nouvelle = replace(v, id=nouvel_id(), titre="", parent="", repere=(), isolee=True,
+                       squelette=v.squelette and not projet.reseau.pos,
+                       caches=v.caches + tuple(e.id for e in projet.elements if e.cadre == v.cadre
+                                               and e.id not in partis and e.id not in v.caches))
+    nouvelle, _ = _recadrer(projet, pl, nouvelle, partent)
+    reste, decor = replace(v, isolee=True, caches=v.caches + tuple(partis)), pl.decor
+    if not (v.scans or (v.squelette and projet.reseau.pos)):
+        reste, decor = _recadrer(projet, pl, reste, restent)
+    # une rose par feuille suffit, et le dessin isolé est souvent une coupe
+    decor += (("nord:" + nouvelle.id, 0.0, 0.0, 0.0),)
+    projet.remplacer("planches", pl.id, replace(
+        pl, decor=decor, vues=tuple(reste if w.id == v.id else w for w in pl.vues) + (nouvelle,)))
+    for _, w in projet.toutes_vues():  # un détail suit le dessin qu'il agrandit
+        if w.parent == v.id and (w.repere or w.cadre == v.cadre):
+            l, h = w.dim[0] * w.echelle / 2000, w.dim[1] * w.echelle / 2000
+            z = w.repere or (w.centre[0] - l, w.centre[1] - h, w.centre[0] + l, w.centre[1] + h)
+            m = visibles(projet, replace(v, centre=((z[0] + z[2]) / 2, (z[1] + z[3]) / 2),
+                                         dim=((z[2] - z[0]) * 1000 / v.echelle, (z[3] - z[1]) * 1000 / v.echelle)))
+            m = [e for e in m if _traverse(e, z)]
+            if m and all(e.id in partis for e in m):
+                remplacer_vue(projet, replace(w, parent=nouvelle.id))
+    return nouvelle.id
+
+
+def repartir(projet: Projet, nouveaux, sauf=""):
+    """Entre vues séparées d'un même dessin, un élément neuf n'apparaît que dans
+    celles qui montrent son plus proche voisin. `sauf` : vue où l'on dessine."""
+    if not nouveaux:
+        return
+    vues = [v for _, v in projet.toutes_vues() if v.isolee and v.id != sauf and v.cadre == nouveaux[0].cadre]
+    if not vues:
+        return
+    ids = {e.id for e in nouveaux}
+    x, y = nouveaux[0].points[0]
+    voisin = min((e for e in projet.elements if e.cadre == nouveaux[0].cadre and e.id not in ids), default=None,
+                 key=lambda e: min((p[0] - x) ** 2 + (p[1] - y) ** 2 for p in e.points))
+    for v in vues:
+        if voisin and voisin.id in v.caches:
+            remplacer_vue(projet, replace(v, caches=v.caches + tuple(ids)))
 
 
 def vue_des_elements(projet: Projet, ids, pl: Planche, titre="", echelle=None) -> Vue:

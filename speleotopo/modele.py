@@ -139,6 +139,7 @@ class Vue:
     parent: str = ""  # vue où ce détail est repéré
     repere: tuple = ()  # zone repérée dans le parent (xmin, ymin, xmax, ymax) ; vide = la zone même du détail
     caches: tuple = ()  # éléments masqués dans cette vue seulement
+    isolee: bool = False  # séparée d'une autre vue du même espace : ce qu'on dessine va à la plus proche
     azimut: float = 0.0  # pour cadre « projection »
     squelette: bool = True
     stations: bool = False

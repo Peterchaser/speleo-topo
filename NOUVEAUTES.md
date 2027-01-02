@@ -1,5 +1,11 @@
 # Nouveautés
 
+## 0.10.0
+- Séparer un dessin d'une vue : il a sa propre vue, à déplacer et à mettre à l'échelle seule.
+- Changer l'échelle d'une vue agrandit ou réduit son cadre avec le dessin.
+- Cartouche plus compact : moins de la moitié de la place d'avant.
+- Case « Rose des vents » dans les propriétés d'une vue.
+
 ## 0.9.1
 - Rose des vents graduée en degrés à la place de la flèche du nord.
 

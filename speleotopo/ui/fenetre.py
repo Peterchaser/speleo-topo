@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
 
 from .. import __version__, maj, pdfvec, rendu, therion, topodroid
 from .. import operations as op
-from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, a_points, nom_cadre, nouvel_id, sur_courbe
+from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, a_points, est_plan, nom_cadre, nouvel_id, sur_courbe
 from ..symboles import AIRES, LIGNES, POINTS, TABLES
 from . import dialogues as dlg
 from .canevas import CanevasModele, CanevasPlanche
@@ -53,6 +53,7 @@ class Fenetre(QMainWindow):
         self.selection = None
         self.presse = None  # presse-papiers : ("elements", liste, coupé) ou ("vue", vue, coupé) ou ("note", élément)
         self.garder = False  # outil gardé par un double-clic sur son bouton
+        self.a_separer = ""  # vue dont on trace la partie à isoler
         self.detail_attente = None  # détail dont il reste à tracer la zone
         self.pos_texte = QLabel()
         self.modele = CanevasModele(self)
@@ -408,6 +409,7 @@ class Fenetre(QMainWindow):
 
     def activer(self, outil, type_="", garder=False):
         self.garder = garder and outil != "selection"
+        self.a_separer = ""
         if outil != "zone":
             self.detail_attente = None
         if outil in self.listes:
@@ -484,6 +486,7 @@ class Fenetre(QMainWindow):
             m.addAction("Coller", lambda: self.proteger(self.coller))
         m.addAction("Mettre sur une planche…", lambda: self.proteger(self.selection_sur_planche))
         if c is self.feuille:
+            m.addAction("Mettre dans sa propre vue", lambda: self.proteger(self.isoler_selection))
             m.addAction("Masquer dans cette vue", lambda: self.proteger(self.masquer_dans_vue))
         m.addAction("Donner sa vraie échelle…", lambda: self.proteger(self.vraie_echelle))
         m.addAction("Mettre dans son propre espace…", lambda: self.proteger(self.separer_selection))
@@ -504,6 +507,7 @@ class Fenetre(QMainWindow):
         if isinstance(o, Vue):
             if o.cadre != "projection":
                 m.addAction("Modifier le contenu de la vue", lambda: c.activer_vue(o))
+                m.addAction("Séparer un dessin de cette vue…", lambda: self.proteger(self.separer_vue))
             s = m.addMenu("Envoyer vers la planche")
             for i, pl in enumerate(self.projet.planches):
                 if pl.id != c.id:
@@ -556,6 +560,7 @@ class Fenetre(QMainWindow):
             n = op.coller_elements(p, o, c.cadre, (c.metres(20), -c.metres(20)) if meme else (0, 0),
                                    None if meme or (coupe and o[0].cadre == c.cadre) else milieu)
             p.elements += n
+            op.repartir(p, n, self.feuille.active if c is self.feuille else "")
             self.activer("selection")
             c.choisir({e.id for e in n})
             self.actualiser()
@@ -930,6 +935,10 @@ class Fenetre(QMainWindow):
                 b.setToolTip("Ou double-cliquer dans la vue")
                 b.clicked.connect(lambda: self.feuille.activer_vue(self.feuille.objet()))
                 f.addRow(b)
+                b = QPushButton("Séparer un dessin de cette vue…")
+                b.setToolTip("Le mettre dans sa propre vue, à déplacer et à agrandir indépendamment")
+                b.clicked.connect(lambda: self.proteger(self.separer_vue))
+                f.addRow(b)
             self._saisie(f, "Nom du détail" if objet.id in self.projet.reperes_details() else "Titre", "titre", objet)
             calee = op.vue_calee(self.projet, objet)
             if not calee:
@@ -953,6 +962,13 @@ class Fenetre(QMainWindow):
             for nom, c in (("Squelette", "squelette"), ("Stations", "stations"), ("Dessin", "dessin"),
                            ("Annotations", "textes"), ("Scans", "scans"), ("Grille", "grille")):
                 self._case(f, nom, c, objet)
+            if est_plan(objet.cadre):
+                cle = "nord:" + objet.id
+                c = QCheckBox("Rose des vents")
+                c.setChecked(cle in self.feuille.boites or not any(d[0] == cle and d[3] <= 0
+                                                                   for d in self.feuille.planche().decor))
+                c.toggled.connect(lambda oui: self._montrer_rose(cle, oui))
+                f.addRow(c)
         elif isinstance(objet, Planche):
             f.addRow(QLabel("<b>Planche</b>"))
             self._saisie(f, "Nom", "nom", objet)
@@ -981,12 +997,21 @@ class Fenetre(QMainWindow):
         if ancien:
             ancien.deleteLater()
 
+    def _montrer_rose(self, cle, oui):
+        self.projet.memoriser()
+        self.feuille._regler_decor(cle, 0.0, 0.0, 1.0 if oui else 0.0)
+        QTimer.singleShot(0, self.actualiser)
+
     def _modifier(self, champ, valeur):
         o = self.selection
         if o is None or getattr(o, champ) == valeur:
             return
         self.projet.memoriser()
         n = replace(o, **{champ: valeur})
+        if isinstance(o, Vue) and champ == "echelle":  # le cadre suit : la vue montre toujours la même chose
+            k = o.echelle / valeur
+            n = replace(n, dim=(o.dim[0] * k, o.dim[1] * k), pos=(o.pos[0] + o.dim[0] * (1 - k) / 2,
+                                                                  o.pos[1] + o.dim[1] * (1 - k) / 2))
         if (isinstance(o, Planche) and champ == "nom") or (isinstance(o, Vue) and champ == "titre"):
             self.projet.renommer(o.id, valeur)
             n = next(x for p in self.projet.planches for x in (p, *p.vues) if x.id == o.id)
@@ -1458,7 +1483,11 @@ class Fenetre(QMainWindow):
             p = self.projet
             v = next(v for _, v in p.toutes_vues() if v.id == vue)
             p.memoriser()
-            self._taille_reelle(ids, metres / mesure, p.nom_detail(v) or v.titre or "Dessin")
+            nom = p.nom_detail(v) or v.titre or "Dessin"
+            if v.isolee:  # ne pas entraîner le reste du scan, qui a sa propre vue
+                op.donner_taille_reelle(p, ids, metres / mesure, nom)
+            else:
+                self._taille_reelle(ids, metres / mesure, nom)
             self.feuille.desactiver()
             self.feuille.quoi = vue
             self.selection = None
@@ -1544,7 +1573,38 @@ class Fenetre(QMainWindow):
             return
         self.creer_detail(op.parent_par_defaut(self.projet, self.modele.cadre, zone), zone, self.modele.cadre)
 
+    def separer_vue(self):
+        """Première étape : tracer un rectangle autour du dessin qui doit avoir sa propre vue."""
+        v = self.feuille.objet()
+        if not isinstance(v, Vue):
+            raise ValueError("Cliquer d'abord la vue à séparer.")
+        self.activer("zone")
+        self.a_separer = v.id
+        self.statusBar().showMessage("Tracer un rectangle autour du dessin à isoler. Il peut déborder de la vue.")
+
+    def _isoler(self, vue, ids):
+        avant = self.projet._etat()
+        n = op.isoler(self.projet, vue, ids)
+        apres, self.projet.planches = self.projet.planches, avant[1]["planches"]
+        self.projet.memoriser()
+        self.projet.planches = apres
+        self.feuille.desactiver()
+        self.activer("selection")
+        self.feuille.quoi = n
+        self.actualiser()
+        self.montrer_proprietes(self.feuille.objet())
+        self.statusBar().showMessage("Ce dessin a sa propre vue : elle se déplace et change d'échelle seule.")
+
+    def isoler_selection(self):
+        if not self.feuille.active or not self.feuille.sel:
+            raise ValueError("Sélectionner d'abord, dans la vue, ce qu'il faut isoler.")
+        self._isoler(self.feuille.active, set(self.feuille.sel))
+
     def creer_detail(self, parent, zone, cadre=None):
+        if self.a_separer:
+            v = next(v for _, v in self.projet.toutes_vues() if v.id == parent)
+            self.proteger(self._isoler, parent, op.dans_zone(self.projet, v, zone))
+            return
         self.proteger(self._creer_detail, parent, zone, cadre)
 
     def _creer_detail(self, parent, zone, cadre):

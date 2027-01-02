@@ -56,6 +56,8 @@ Un squelette tracé sur un scan donne une longueur approximative, limitée par l
   2 ») se déplace par son bord ; un double-clic dessus ouvre la feuille du détail.
 - **Renommer** : F2, double-clic sur la planche dans l'arbre, ou clic droit sur le repère. Un détail, sa planche
   (« Détail A : nom »), son cartouche et son repère portent toujours le même nom.
+- **Séparer un dessin d'une vue** : bouton dans les propriétés de la vue, puis rectangle autour du dessin. Chaque vue
+  se déplace et change d'échelle seule.
 - **Ctrl+C / Ctrl+V** : des éléments collés sur une planche y créent une vue *liée* au dessin, qui ne montre qu'eux.
   Une vue se copie aussi d'une planche à l'autre (clic droit : *Envoyer vers la planche*).
 - **Plusieurs échelles sur un même plan** : sélectionner le dessin, *Scan > Donner sa vraie échelle à la sélection*,

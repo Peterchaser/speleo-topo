@@ -471,6 +471,7 @@ class Edition(Canevas):
         n = [replace(op.transformer(e, 1 + 0j, complex(d, -d)), id=nouvel_id(),
                      groupe=groupes.setdefault(e.groupe, nouvel_id()) if e.groupe else "") for e in l]
         self.projet.elements += n
+        op.repartir(self.projet, n, getattr(self, "active", ""))
         self.sel = {e.id for e in n}
         self.change.emit()
         self._annoncer()
@@ -503,6 +504,7 @@ class Edition(Canevas):
                     op.releve_proche(self.projet, self.cadre, points[0]), **k)
         self.projet.memoriser()
         self.projet.elements.append(e)
+        op.repartir(self.projet, [e], getattr(self, "active", ""))
         self.change.emit()
         return e
 
@@ -1048,8 +1050,9 @@ class CanevasPlanche(Edition):
                                                          annotations=changer(pl.annotations)))
 
     def vue_sous(self, p):
-        return next((v for v in reversed(self.planche().vues)
-                     if rendu.rect_vue(v).contains(QPointF(*p))), None)
+        """La plus petite vue sous ce point : deux vues séparées d'un même dessin se chevauchent souvent."""
+        return min((v for v in reversed(self.planche().vues) if rendu.rect_vue(v).contains(QPointF(*p))),
+                   key=lambda v: v.dim[0] * v.dim[1], default=None)
 
     def _boite_annotation(self, a) -> QRectF:
         if a.genre == "texte":
@@ -1284,7 +1287,7 @@ class CanevasPlanche(Edition):
             if self.quoi:
                 self.geste_feuille = ("deplacer", p, list(self.projet.planches), None)
         elif self.outil == "zone":
-            if self.vue_sous(p):
+            if self.vue_sous(p) or self.f.a_separer:  # pour séparer, le rectangle peut partir du bord
                 self.points = [p]
         elif self.outil in ("texte", "fleche", "cote"):
             self.points.append(p)
@@ -1307,10 +1310,7 @@ class CanevasPlanche(Edition):
             return
         self.geste_feuille = None
         pl = self.planche()
-        L, H = rendu.taille_feuille(pl)
-        l = min(180.0, L - 2 * rendu.MARGE)
-        if QRectF(L - rendu.MARGE - l, H - rendu.MARGE - rendu.HAUT_CARTOUCHE, l,
-                  rendu.HAUT_CARTOUCHE).contains(QPointF(*p)):
+        if rendu.rect_cartouche(pl).contains(QPointF(*p)):
             self.cartouche.emit()
             return
         quoi = self._sous(p)
@@ -1445,6 +1445,8 @@ class CanevasPlanche(Edition):
         elif self.outil == "zone" and self.points:
             a, self.points = self.points[0], []
             b, v = self.mm(ev.position()), self.vue_sous(a)
+            if self.f.a_separer:
+                v = next((x for x in self.planche().vues if x.id == self.f.a_separer), None)
             if v and abs(a[0] - b[0]) > 3 and abs(a[1] - b[1]) > 3:
                 if v.cadre == "projection":
                     self.message.emit("Une coupe projetée ne contient que le squelette : pas de détail possible.")

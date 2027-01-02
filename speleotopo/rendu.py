@@ -22,7 +22,7 @@ from .symboles import AIRES, BLEU, COULEURS_TD, INVERSES, LIGNES, NOIR, POINTS, 
 FORMATS = {"A4": (210, 297), "A3": (297, 420), "A2": (420, 594), "A1": (594, 841), "A0": (841, 1189)}
 ECHELLES = (50, 100, 200, 250, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000, 15000,
             20000, 25000, 50000)
-MARGE, HAUT_CARTOUCHE = 10.0, 42.0
+MARGE, LARGE_CARTOUCHE, HAUT_CARTOUCHE = 10.0, 130.0, 24.0
 POLICE = "Arial"
 
 
@@ -747,7 +747,7 @@ def dessiner_planche(qp: QPainter, projet: Projet, pl: Planche, cache: Cache, mi
     if pl.legende:
         _legende(pt, projet, pl, deco)
     _cadre_feuille(pt, L, H)
-    _cartouche(pt, projet, pl, L, H, floues)
+    _cartouche(pt, projet, pl, floues)
     return boites
 
 
@@ -885,7 +885,7 @@ def _legende(pt, projet, pl, deco):
     col = 46
     largeur = L - 2 * MARGE - _largeur_cartouche(L) - 4
     base = H - MARGE - 4
-    if largeur < col:  # feuille étroite : au-dessus du cartouche
+    if largeur < 2 * col:  # feuille étroite : au-dessus du cartouche
         largeur, base = L - 2 * MARGE - 6, base - HAUT_CARTOUCHE - 1
     lignes = math.ceil(len(entrees) / max(1, int(largeur // col)))
     # en bas à gauche ; si la liste est longue, elle monte sur la zone de dessin, sur fond blanc
@@ -943,7 +943,13 @@ def _cadre_feuille(pt, L, H):
 
 
 def _largeur_cartouche(L):
-    return min(180.0, L - 2 * MARGE)
+    return min(LARGE_CARTOUCHE, L - 2 * MARGE)
+
+
+def rect_cartouche(pl: Planche) -> QRectF:
+    L, H = taille_feuille(pl)
+    l = _largeur_cartouche(L)
+    return QRectF(L - MARGE - l, H - MARGE - HAUT_CARTOUCHE, l, HAUT_CARTOUCHE)
 
 
 def _ajuste(pt, x, y, s, h, larg, **k):
@@ -952,37 +958,36 @@ def _ajuste(pt, x, y, s, h, larg, **k):
     pt.texte(x, y, s, h * min(1, larg / w) if w else h, **k)
 
 
-def _cartouche(pt, projet, pl, L, H, floues=()):
+def _cartouche(pt, projet, pl, floues=()):
     i, res = projet.infos, projet.reseau
-    l, h = _largeur_cartouche(L), HAUT_CARTOUCHE
-    x, y = L - MARGE - l, H - MARGE - h
-    pt.rect(QRectF(x, y, l, h), NOIR, .5, "white")
-    c1, c2 = l * .5, l * .78
+    r = rect_cartouche(pl)
+    x, y, l, h = r.x(), r.y(), r.width(), r.height()
+    pt.rect(r, NOIR, .5, "white")
+    c = [l * .45, l * .635, l * .82, l]
     p = QPainterPath()
-    for a, b in (((c1, 0), (c1, h)), ((c2, 0), (c2, h)), ((0, 22), (c1, 22)), ((c1, 10.5), (l, 10.5)),
-                 ((c1, 21), (l, 21)), ((c1, 31.5), (l, 31.5))):
+    for a, b in (((c[0], 0), (c[0], h)), ((c[1], 0), (c[1], h)), ((c[2], 0), (c[2], h)), ((c[0], h / 2), (l, h / 2))):
         p.moveTo(x + a[0], y + a[1])
         p.lineTo(x + b[0], y + b[1])
     pt.tracer(p, NOIR, .2)
-    _ajuste(pt, x + 3, y + 9, i.titre, 5.5, c1 - 6, gras=True)
-    _ajuste(pt, x + 3, y + 15, i.lieu, 2.5, c1 - 6)
-    _ajuste(pt, x + 3, y + 20, i.societe, 2.5, c1 - 6)
-    _ajuste(pt, x + 3, y + 28, projet.nom_planche(pl), 3.6, c1 - 6, gras=True)
-    _ajuste(pt, x + 3, y + 33.5, f"Topographie : {i.equipe}", 2, c1 - 6)
-    _ajuste(pt, x + 3, y + 37, i.notes, 2, c1 - 6)
+    # à gauche : les deux noms, puis seulement les renseignements remplis
+    signatures = "  ·  ".join(f"{n} : {v}" for n, v in (("Topo", i.equipe), ("Dessin", i.dessin)) if v)
+    petits = [s for s in ("  ·  ".join(filter(None, (i.lieu, i.societe))), signatures, i.notes) if s]
+    haut = y + (h - 11.2 - 2.9 * len(petits)) / 2
+    _ajuste(pt, x + 2.5, haut + 4.2, i.titre, 4.2, c[0] - 5, gras=True)
+    _ajuste(pt, x + 2.5, haut + 9.8, projet.nom_planche(pl), 2.9, c[0] - 5, gras=True)
+    for n, s in enumerate(petits):
+        _ajuste(pt, x + 2.5, haut + 13.6 + 2.9 * n, s, 1.7, c[0] - 5)
     ech = {v.echelle for v in pl.vues}
     libelle = ("à définir" if floues else f"1:{nombre_echelle(ech.pop())}" if len(ech) == 1 else "voir les vues")
     num = next((n + 1 for n, q in enumerate(projet.planches) if q.id == pl.id), 1)
-    cases = [(c1, c2, 0, "Développement", i.developpement or (f"{nombre(round(res.developpement))} m" if res.pos else "non mesuré")),
-             (c2, l, 0, "Dénivelé", i.denivele or (f"{nombre(round(res.denivele))} m" if res.pos else "non mesuré")),
-             (c1, c2, 10.5, "Dessin", i.dessin), (c2, l, 10.5, "Date", i.dates),
-             (c1, c2, 21, "Échelle", libelle),
-             (c2, l, 21, "Format", pl.format),
-             (c1, c2, 31.5, "Logiciel", f"SpéléoTopo {__version__}"),
-             (c2, l, 31.5, "Feuille", f"{num} / {max(1, len(projet.planches))}")]
-    for a, b, dy, nom, val in cases:
-        pt.texte(x + a + 2, y + dy + 3.2, nom, 1.6, "#666666")
-        _ajuste(pt, x + a + 2, y + dy + 8.2, val, 3, b - a - 4)
+    cases = [("Développement", i.developpement or (f"{nombre(round(res.developpement))} m" if res.pos else "non mesuré")),
+             ("Dénivelé", i.denivele or (f"{nombre(round(res.denivele))} m" if res.pos else "non mesuré")),
+             ("Date", i.dates), ("Échelle", libelle), ("Format", pl.format),
+             ("Feuille", f"{num} / {max(1, len(projet.planches))}")]
+    for n, (nom, val) in enumerate(cases):
+        a, dy = x + c[n % 3] + 1.8, y + n // 3 * h / 2
+        pt.texte(a, dy + 3.3, nom, 1.5, "#666666")
+        _ajuste(pt, a, dy + 8.8, val, 2.6, c[n % 3 + 1] - c[n % 3] - 3.6)
 
 
 def exporter_pdf(projet: Projet, chemin_pdf: str, planches=None):
