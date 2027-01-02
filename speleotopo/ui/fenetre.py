@@ -385,7 +385,11 @@ class Fenetre(QMainWindow):
             os.unlink(fichier)
             self.statusBar().showMessage("Mise à jour remise à plus tard.")
             return
-        maj.remplacer(exe, fichier)
+        try:
+            maj.remplacer(exe, fichier)
+        except OSError as e:
+            self._maj_a_la_main("Windows refuse de remplacer le logiciel." if e.errno else str(e))
+            return
         maj.relancer(exe, [self.projet.chemin] if self.projet.chemin else [])
         self.projet.modifie = False
         self.close()

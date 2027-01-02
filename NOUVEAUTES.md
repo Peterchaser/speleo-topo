@@ -1,5 +1,8 @@
 # Nouveautés
 
+## 0.10.1
+- Mise à jour : plus d'erreur « Accès refusé » quand l'ancienne version est encore ouverte.
+
 ## 0.10.0
 - Séparer un dessin d'une vue : il a sa propre vue, à déplacer et à mettre à l'échelle seule.
 - Changer l'échelle d'une vue agrandit ou réduit son cadre avec le dessin.

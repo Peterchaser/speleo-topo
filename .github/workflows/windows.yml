@@ -50,6 +50,9 @@ jobs:
           Copy-Item dist\SpeleoTopo.exe serveur
           Copy-Item dist\SpeleoTopo.exe installe
           python outils/version_json.py serveur/SpeleoTopo.exe serveur/version.json 99.0
+          # une ancienne version encore ouverte ne doit pas bloquer la mise à jour
+          Set-Content installe\SpeleoTopo.exe.ancien "x"
+          $verrou = [IO.File]::Open("$PWD\installe\SpeleoTopo.exe.ancien", "Open", "Read", "None")
           $s = Start-Process python -ArgumentList "-m","http.server","8123","--bind","127.0.0.1","--directory","serveur" -PassThru
           Start-Sleep 3
           $p = Start-Process installe\SpeleoTopo.exe -ArgumentList "--essai-maj","http://127.0.0.1:8123/" -WorkingDirectory installe -PassThru
@@ -63,9 +66,10 @@ jobs:
           Write-Host (Relance)
           Get-ChildItem installe | Format-Table Name, Length
           Stop-Process $s
+          $verrou.Close()
           if (-not $fini -or $p.ExitCode -ne 0) { throw "La mise à jour a échoué" }
           if (-not (Relance).Contains("résultat : 0")) { throw "La nouvelle version ne se relance pas" }
-          if (-not (Test-Path installe\SpeleoTopo.exe.ancien) -or (Test-Path installe\SpeleoTopo.exe.nouveau)) { throw "Fichiers inattendus" }
+          if (-not (Test-Path installe\SpeleoTopo.exe.ancien2) -or (Test-Path installe\SpeleoTopo.exe.nouveau)) { throw "Fichiers inattendus" }
       - uses: actions/upload-artifact@v4
         with:
           name: SpeleoTopo-Windows

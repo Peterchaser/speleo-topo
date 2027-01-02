@@ -103,5 +103,32 @@ def test_remplacement_impossible_remet_l_ancien(tmp_path):
     assert exe.read_bytes() == b"vieux" and len(os.listdir(tmp_path)) == 1
 
 
+def test_ancien_encore_ouvert(tmp_path, monkeypatch):
+    """« WinError 5 : accès refusé » : le .ancien de la mise à jour d'avant tourne encore."""
+    exe, bloques, vrai = tmp_path / "a.exe", {str(tmp_path / "a.exe.ancien")}, os.unlink
+
+    def unlink(f, *a, **k):
+        if str(f) in bloques:
+            raise PermissionError(5, "Accès refusé")
+        vrai(f, *a, **k)
+    monkeypatch.setattr(os, "unlink", unlink)
+    (tmp_path / "a.exe.ancien").write_bytes(b"tres vieux")
+    for tour in (b"v2", b"v3"):  # plusieurs mises à jour de suite
+        avant = exe.read_bytes() if exe.exists() else b"v1"
+        exe.write_bytes(avant)
+        (tmp_path / "a.exe.nouveau").write_bytes(tour)
+        maj.remplacer(str(exe), str(exe) + ".nouveau")
+        assert exe.read_bytes() == tour and (tmp_path / "a.exe.ancien2").read_bytes() == avant
+    bloques.clear()
+    maj.nettoyer(str(exe))
+    assert os.listdir(tmp_path) == ["a.exe"]
+    bloques |= {f"{exe}.ancien{n}" for n in maj._RANGS}
+    for f in bloques:
+        open(f, "wb").close()
+    with pytest.raises(OSError, match="encore ouvertes"):
+        maj.remplacer(str(exe), str(exe) + ".nouveau")
+    assert exe.read_bytes() == b"v3"
+
+
 def test_numero():
     assert maj.numero("0.10.0") > maj.numero("0.9.3")

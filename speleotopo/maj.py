@@ -42,20 +42,31 @@ def executable() -> str:
     return sys.executable if getattr(sys, "frozen", False) else ""
 
 
+_RANGS = ("", *map(str, range(2, 21)))
+
+
 def nettoyer(exe: str):
-    """Efface l'ancienne version laissée par la mise à jour précédente."""
-    for suffixe in (".ancien", ".nouveau"):
+    """Efface les anciennes versions laissées par les mises à jour précédentes."""
+    for f in [exe + ".nouveau", *(f"{exe}.ancien{n}" for n in _RANGS)]:
         try:
-            os.unlink(exe + suffixe)
+            os.unlink(f)
         except OSError:
             pass  # absent, ou encore en cours de fermeture : ce sera pour la prochaine fois
 
 
 def remplacer(exe: str, nouveau: str):
     """Windows interdit d'écraser un programme ouvert, mais permet de le renommer."""
-    ancien = exe + ".ancien"
-    if os.path.exists(ancien):
-        os.unlink(ancien)
+    for n in _RANGS:  # un .ancien peut être encore ouvert (autre fenêtre, antivirus) : on prend le nom suivant
+        ancien = f"{exe}.ancien{n}"
+        try:
+            if os.path.exists(ancien):
+                os.unlink(ancien)
+            break
+        except OSError:
+            continue
+    else:
+        raise OSError("D'anciennes versions de SpéléoTopo sont encore ouvertes. Ferme toutes ses fenêtres, ou "
+                      "redémarre l'ordinateur, puis recommence.")
     os.rename(exe, ancien)
     try:
         os.rename(nouveau, exe)
