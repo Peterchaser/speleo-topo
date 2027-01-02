@@ -243,7 +243,7 @@ def planche_squelette(projet: Projet, format_=None, echelle=None, cadre=PLAN, az
     larg, haut = b[2] - b[0] + 2 * marge, b[3] - b[1] + 2 * marge
     f, paysage, e = rendu.choisir_page(larg, haut, format_, echelle)
     pl = Planche(nouvel_id(), {PLAN: "Vue d'ensemble", COUPE: "Coupe développée d'ensemble"}.get(
-        cadre, "Coupe projetée d'ensemble"), f, paysage, legende=False)
+        cadre, "Coupe projetée d'ensemble"), f, paysage, legende=not projet.reseau.pos)
     z = rendu.zone_dessin(pl)
     nom = "Plan" if est_plan(cadre) else "Coupe projetée" if cadre == "projection" else nom_cadre(cadre)
     v = Vue(nouvel_id(), cadre, ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), e, (z.x(), z.y()),

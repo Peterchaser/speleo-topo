@@ -103,6 +103,7 @@ class Element:
     epaisseur: float = 0.0  # mm sur le papier, choisie pour cette ligne ; 0 = celle de son type
     trait: float = 0.0  # épaisseur en mètres sur le terrain ; 0 = celle du type
     gras: bool = False
+    serre: bool = False  # texte sur une courbe : espacement normal au lieu de s'étaler sur toute la courbe
     libre: bool = False  # remplissage qui ne s'arrête pas aux parois
     hauteur: float = 0.0  # texte : hauteur des majuscules en mètres ; 0 = taille fixe sur le papier
     groupe: str = ""  # éléments sélectionnés et déplacés ensemble
@@ -186,7 +187,19 @@ def _depuis(classe, d: dict):
     if classe is Planche:
         d["vues"] = tuple(_depuis(Vue, v) for v in d.get("vues", ()))
         d["annotations"] = tuple(_depuis(Element, v) for v in d.get("annotations", ()))
+    if classe is Element and d.get("genre") == "aire" and d.get("type") == "galets":
+        d["type"] = "blocs"  # ce remplissage n'existe plus depuis la 0.8
     return classe(**d)
+
+
+def sur_courbe(e: Element) -> bool:
+    """Texte écrit le long d'une courbe : ses points sont ceux de la courbe."""
+    return e.genre == "texte" and len(e.points) > 1
+
+
+def a_points(e: Element) -> bool:
+    """Élément qui se modifie point par point, et non par une boîte."""
+    return e.genre not in ("texte", "point") or sur_courbe(e)
 
 
 def redresser(angle: float) -> float:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-                               QHeaderView, QLabel, QLineEdit, QTableWidget, QTableWidgetItem, QVBoxLayout)
+                               QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 from .. import reseau
 from ..modele import Projet, Visee, cle
@@ -43,6 +43,33 @@ def nombre_champ(valeur=0.0, mini=-1e7, maxi=1e7, dec=2, suffixe=""):
 def liste_stations(projet: Projet, releve: str) -> list[str]:
     r = next((r for r in projet.releves if r.nom == releve), None)
     return list(dict.fromkeys(s for v in (r.visees if r else ()) if v.a for s in (v.de, v.a)))
+
+
+class _Saisie(QPlainTextEdit):
+    def __init__(self, dialogue, texte):
+        super().__init__(texte)
+        self.dialogue = dialogue
+
+    def keyPressEvent(self, ev):
+        if ev.key() in (Qt.Key_Return, Qt.Key_Enter) and not ev.modifiers() & Qt.ShiftModifier:
+            self.dialogue.accept()
+        else:
+            super().keyPressEvent(ev)
+
+
+class DialogueTexte(Dialogue):
+    """Entrée valide ; Maj + Entrée passe à la ligne."""
+
+    def __init__(self, parent, defaut=""):
+        super().__init__(parent, "Texte", "Entrée : valider. Maj + Entrée : aller à la ligne.")
+        self.saisie = _Saisie(self, defaut)
+        self.saisie.selectAll()
+        self.v.addWidget(self.saisie)
+        self.resize(420, 190)
+        self.saisie.setFocus()
+
+    def texte(self):
+        return self.saisie.toPlainText().strip()
 
 
 class DialogueRaccord(Dialogue):

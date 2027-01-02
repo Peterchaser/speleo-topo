@@ -90,9 +90,8 @@ LIGNES = {
 AIRES = {
     "eau": ("Eau", BLEU, "hachures"),
     "siphon": ("Siphon", BLEU, "croise"),
-    "blocs": ("Blocs", NOIR, "bloc"),
+    "blocs": ("Blocs", NOIR, "galets"),
     "eboulis": ("Éboulis", NOIR, "eboulis"),
-    "galets": ("Galets", NOIR, "galets"),
     "sable": ("Sable", NOIR, "sable"),
     "argile": ("Argile", BRUN, "argile"),
     "coulee": ("Concrétion", NOIR, "coulee"),
@@ -121,7 +120,7 @@ _TD = {
                          "paroi_concretion",
               "#ff00ff": "puits meandre", "#ff99ff": "cheminee voute", "#ffcc66": "rocher", "#ffcc00": "pente",
               "#00cc00": "limite", "#6699ff": "eau rive", "#cccccc": "fleche"},
-    "aire": {"#ff3333": "blocs", "#99ff00": "argile", "#ff6666": "eboulis", "#ff9900": "galets",
+    "aire": {"#ff3333": "blocs", "#99ff00": "argile", "#ff6666": "eboulis",
              "#ffff66": "sable", "#6699ff": "eau siphon", "#cccccc": "glace"},
 }
 COULEURS_TD = {(g, t): c for g, d in _TD.items() for c, ts in d.items() for t in ts.split()}
@@ -152,7 +151,7 @@ _ALIAS = {
               "slope": "pente", "border": "limite", "contour": "contour", "ceiling-meander": "voute",
               "floor-meander": "meandre", "flowstone": "coulee", "water-flow": "eau", "arrow": "fleche",
               "section": "section", "rope": "corde", "border:visible": "limite"},
-    "aire": {"water": "eau", "sump": "siphon", "blocks": "blocs", "debris": "eboulis", "pebbles": "galets",
+    "aire": {"water": "eau", "sump": "siphon", "blocks": "blocs", "debris": "eboulis", "pebbles": "blocs",
              "sand": "sable", "clay": "argile", "flowstone": "coulee", "snow": "neige", "ice": "glace",
              "pillar": "pilier", "bedrock": "pilier"},
 }

@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
 
 from .. import __version__, maj, pdfvec, rendu, therion, topodroid
 from .. import operations as op
-from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, nom_cadre, nouvel_id
+from ..modele import COUPE, PLAN, Element, ErreurFichier, Infos, Planche, Projet, Scan, Vue, a_points, nom_cadre, nouvel_id, sur_courbe
 from ..symboles import AIRES, LIGNES, POINTS, TABLES
 from . import dialogues as dlg
 from .canevas import CanevasModele, CanevasPlanche
@@ -276,7 +276,7 @@ class Fenetre(QMainWindow):
         self.boutons = {}
         for outil, texte, touche in (("selection", "Sélection", "Escape"), ("ligne", "Ligne", "L"),
                                      ("aire", "Remplissage", "R"), ("point", "Symbole", "S"),
-                                     ("texte", "Texte", "T"), ("fleche", "Annotation fléchée", "A"),
+                                     ("texte", "Texte", "T"), ("courbe", "Texte sur courbe", ""), ("fleche", "Annotation fléchée", "A"),
                                      ("cote", "Cote", "C"), ("zone", "Détail", ""),
                                      ("cheminement", "Squelette sur scan", "")):
             a = QAction(texte, self, checkable=True)
@@ -378,8 +378,8 @@ class Fenetre(QMainWindow):
         self.pos_texte.setText(s)
 
     def demander_texte(self, defaut=""):
-        s, ok = QInputDialog.getMultiLineText(self, "Texte", "Texte :", defaut)
-        return s.strip() if ok else ""
+        d = dlg.DialogueTexte(self, defaut)
+        return d.texte() if d.ok() else ""
 
     def canevas(self):
         return self.pile.currentWidget()
@@ -395,7 +395,7 @@ class Fenetre(QMainWindow):
                 type_ = it.data(Qt.UserRole)
                 l.setCurrentItem(it)
         sur_feuille = self.canevas() is self.feuille
-        if sur_feuille and (outil == "cheminement" or (outil in ("ligne", "aire", "point") and not self.feuille.active)):
+        if sur_feuille and (outil == "cheminement" or (outil in ("ligne", "aire", "point", "courbe") and not self.feuille.active)):
             self.montrer_modele(self.modele.cadre)
         if outil == "cheminement" and self.modele.cadre != PLAN:  # le réseau ne vit que dans le plan
             self.montrer_modele(PLAN)
@@ -437,7 +437,9 @@ class Fenetre(QMainWindow):
         l = c.elements_sel()
         if len(l) == 1 and l[0].genre in ("texte", "fleche", "cote", "point"):
             m.addAction("Modifier le texte", lambda: c.editer_texte(l[0]))
-        if len(l) == 1 and l[0].genre in ("ligne", "aire"):
+        if len(l) == 1 and l[0].genre == "ligne":
+            m.addAction("Écrire un texte le long de cette ligne…", lambda: self.proteger(c.texte_sur_ligne))
+        if len(l) == 1 and a_points(l[0]) and l[0].genre in ("ligne", "aire", "texte"):
             if c.pts:
                 m.addAction("Supprimer les points choisis", c.supprimer_points)
                 if l[0].genre == "ligne":
@@ -569,7 +571,8 @@ class Fenetre(QMainWindow):
         while (round(x), round(y)) in occupe:
             x, y = x + 6, y + 6
         v = replace(v, pos=(x, y))
-        self.projet.remplacer("planches", pl.id, replace(pl, vues=pl.vues + (v,)))
+        # la légende recense ce que les vues montrent : elle s'affiche dès qu'un dessin arrive
+        self.projet.remplacer("planches", pl.id, replace(pl, vues=pl.vues + (v,), legende=pl.legende or v.dessin))
         c.quoi = v.id
         self.activer("selection")
         self.actualiser()
@@ -849,10 +852,19 @@ class Fenetre(QMainWindow):
                 self._corps(f, [objet])
                 if objet.genre == "texte":
                     self._case(f, "Gras", "gras", objet)
-            if objet.genre in ("point", "texte"):
+                if sur_courbe(objet):
+                    self._case(f, "Espacement normal (sans étaler)", "serre", objet)
+                    self._case(f, "Écrire de l'autre côté", "inverse", objet)
+                    x = QLabel("Les points orange modifient la courbe.")
+                    x.setWordWrap(True)
+                    f.addRow(x)
+            if objet.genre in ("point", "texte") and not sur_courbe(objet):
                 self._nombre(f, "Orientation", "angle", objet, -360, 360, "°")
             if objet.genre == "ligne":
                 self._epaisseur(f, [objet])
+                b = QPushButton("Écrire un texte le long de cette ligne…")
+                b.clicked.connect(lambda: self.proteger(self.canevas().texte_sur_ligne))
+                f.addRow(b)
             if objet.genre in ("ligne", "aire") and objet.cadre != "feuille":
                 c = self.canevas()
                 f.addRow(QLabel(f"{len(objet.points)} points, {len(c.pts)} choisis" if c.pts else

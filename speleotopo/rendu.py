@@ -7,6 +7,7 @@ import re
 from dataclasses import replace
 from functools import lru_cache
 
+import numpy as np
 import shapely
 import shapely.affinity
 from PySide6.QtCore import QMarginsF, QPointF, QRectF, QSizeF, Qt
@@ -14,7 +15,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPageLa
                            QPainterPath, QPdfWriter, QPen, QPolygonF, QTransform)
 
 from . import __version__
-from .modele import COUPE, Element, Planche, Projet, Vue, est_plan
+from .modele import COUPE, Element, Planche, Projet, Vue, est_plan, sur_courbe
 from .remplissage import PAROIS, limiter
 from .symboles import AIRES, BLEU, COULEURS_TD, INVERSES, LIGNES, NOIR, POINTS, ROUGE, SANS_LEGENDE, TABLES
 
@@ -318,7 +319,7 @@ def _aire(pt: Peintre, e: Element, path, clip: QRectF, geo=None):
 
 
 # motif : (pas de la grille, rayon du symbole, tailles essayées du plus grand au plus petit), en mm
-_SEMIS = {"bloc": (3.5, 1.7, (1.1, .8, .55, .38)), "eboulis": (3.2, 1.75, (.9, .65, .45)), "galets": (1.7, .5, (1.0, .7)),
+_SEMIS = {"eboulis": (3.2, 1.75, (.9, .65, .45)), "galets": (2.0, .62, (1.25, .9, .6, .4)),
           "sable": (1.35, .13, (1.0,)), "argile": (3.2, 1.4, (1.0, .65)), "coulee": (3.2, 1.6, (1.0, .65)),
           "neige": (3.0, 1.15, (1.0, .6)), "glace": (3.0, 1.2, (1.0, .6))}
 
@@ -389,10 +390,56 @@ def largeur_texte(s, h, gras=False):
     return max(fm.horizontalAdvance(l) for l in s.split("\n")) * h / 72
 
 
+def lettres_sur_courbe(points, lisse, texte, h, gras=False, inverse=False, serre=False):
+    """[(lettre, x, y, angle en degrés, largeur)] : milieu de chaque lettre sur la ligne de base.
+    L'espace libre est partagé également entre les lettres, d'un bout à l'autre de la
+    courbe. Repère : y vers le bas."""
+    q = [(p.x(), p.y()) for s in chemin(points, lisse=lisse).toSubpathPolygons() for p in s]
+    q = [p for i, p in enumerate(q) if not i or math.dist(p, q[i - 1]) > 1e-9]
+    texte = " ".join(texte.split())
+    if len(q) < 2 or not texte:
+        return []
+    # lisible de gauche à droite, quel que soit le sens du tracé
+    if (q[-1][0] < q[0][0]) != inverse:
+        q.reverse()
+    xs, ys = np.array([p[0] for p in q]), np.array([p[1] for p in q])
+    s = np.concatenate([[0], np.cumsum(np.hypot(np.diff(xs), np.diff(ys)))])
+    larg = [largeur_texte(c, h, gras) for c in texte]
+    libre = float(s[-1]) - sum(larg)
+    normal = .06 * h
+    jeu = normal if serre else libre / max(len(texte) - 1, 1)
+    if serre:
+        depart = (float(s[-1]) - sum(larg) - jeu * (len(texte) - 1)) / 2
+    else:
+        depart = libre / 2 if len(texte) == 1 else 0.0
+    res = []
+    for c, l in zip(texte, larg):
+        m = depart + l / 2
+        d = max(l / 2, .35 * h)  # inclinaison moyenne sous la lettre : pas de tremblement
+        a, b = (np.interp([max(m - d, 0), min(m + d, s[-1])], s, v) for v in (xs, ys))
+        x, y = np.interp(m, s, xs), np.interp(m, s, ys)
+        if 0 <= m <= s[-1]:
+            res.append((c, float(x), float(y), math.degrees(math.atan2(b[1] - b[0], a[1] - a[0])), l))
+        depart += l + jeu
+    return res
+
+
+def _hauteur_monde(e: Element, echelle):
+    return e.hauteur or 2.4 * e.taille * echelle / 1000
+
+
 def contour_texte(e: Element, echelle):
-    """Les quatre coins d'un texte, en mètres."""
-    m = echelle / 1000
-    h = e.hauteur or 2.4 * e.taille * m
+    """Contour d'un texte, en mètres : ses quatre coins, ou une bande le long de sa courbe."""
+    h = _hauteur_monde(e, echelle)
+    if sur_courbe(e):
+        haut, bas = [], []
+        for _, x, y, a, l in lettres_sur_courbe([(x, -y) for x, y in e.points], e.lisse, e.texte or "?", h, e.gras,
+                                                e.inverse, e.serre):
+            c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+            for d in (-l / 2, l / 2):
+                haut.append((x + d * c + h * s, -(y + d * s - h * c)))
+                bas.append((x + d * c - .25 * h * s, -(y + d * s + .25 * h * c)))
+        return haut + bas[::-1] or list(e.points)
     lignes = (e.texte or "?").split("\n")
     l, bas = largeur_texte(e.texte or "?", h, e.gras), -(len(lignes) - 1) * h * 135 / 72 - .25 * h
     a = math.radians(e.angle)
@@ -419,7 +466,11 @@ def _annotation(pt: Peintre, e: Element, mm, metres=None, bord: QRectF | None = 
         g = x if ancre == "g" else x - w
         g = max(min(g, bord.right() - w - 1), bord.left() + 1)
         return g if ancre == "g" else g + w
-    if e.genre == "texte":
+    if sur_courbe(e):
+        for c, x, y, a, _ in lettres_sur_courbe(mm, e.lisse, e.texte or "?", h, e.gras, e.inverse, e.serre):
+            if c != " ":
+                pt.texte(x, y, c, h, e.couleur or NOIR, gras=e.gras, angle=a, ancre="c", halo=not _claire(e.couleur))
+    elif e.genre == "texte":
         x, y = mm[0]
         pt.texte(rentrer(x) if not e.angle else x, y, e.texte or "?", h, e.couleur or NOIR, gras=e.gras, angle=e.angle, halo=not _claire(e.couleur))
     elif e.genre == "fleche" and len(mm) > 1:  # points : bout de la flèche, puis texte
@@ -779,16 +830,23 @@ def _legende(pt, projet, pl, deco):
     if not entrees:
         return
     L, H = taille_feuille(pl)
+    col = 46
     largeur = L - 2 * MARGE - _largeur_cartouche(L) - 4
-    if largeur < 45:
-        return
-    x0, y0 = MARGE + 3, H - MARGE - HAUT_CARTOUCHE + 5
-    lignes, col = 7, 46
-    places = lignes * max(1, int(largeur // col))
+    base = H - MARGE - 4
+    if largeur < col:  # feuille étroite : au-dessus du cartouche
+        largeur, base = L - 2 * MARGE - 6, base - HAUT_CARTOUCHE - 1
+    lignes = math.ceil(len(entrees) / max(1, int(largeur // col)))
+    # en bas à gauche ; si la liste est longue, elle monte sur la zone de dessin, sur fond blanc
+    x0, y0 = MARGE + 3, min(H - MARGE - HAUT_CARTOUCHE + 5, base - 5 - (lignes - 1) * 4.8)
+    if largeur >= L - 2 * MARGE - 6:
+        y0 = base - 5 - (lignes - 1) * 4.8
+    cadre = QRectF(x0, y0 - 3, math.ceil(len(entrees) / lignes) * col, 6 + lignes * 4.8)
 
     def tracer():
+        if y0 < H - MARGE - HAUT_CARTOUCHE + 3:
+            pt.rect(cadre.adjusted(-2, -1.5, 1, 0), NOIR, .15, "white")
         pt.texte(x0, y0, "LÉGENDE", 2.6, gras=True)
-        for n, (g, t, nom) in enumerate(entrees[:places]):
+        for n, (g, t, nom) in enumerate(entrees):
             x, y = x0 + n // lignes * col, y0 + 5 + n % lignes * 4.8
             if g == "point":
                 pt.symbole(x + 4, y - .8, t, taille=.95)
@@ -801,10 +859,7 @@ def _legende(pt, projet, pl, deco):
                     l = Element("legende", g, t, ((x, y - .8), (x + 8, y - .8)))
                     _ligne(pt, l, chemin(l.points), l.points)
             _ajuste(pt, x + 10, y, f"{nom} (TopoDroid)" if nom else TABLES[g][t][0], 1.9, col - 11)
-        if len(entrees) > places:
-            pt.texte(x0 + 22, y0, f"({len(entrees) - places} symboles non affichés, faute de place)", 1.8)
-    n = min(len(entrees), places)
-    deco("legende", QRectF(x0, y0 - 3, math.ceil(n / lignes) * col, 6 + min(n, lignes) * 4.8), tracer)
+    deco("legende", cadre, tracer)
 
 
 def _cadre_feuille(pt, L, H):

@@ -1,5 +1,11 @@
 # Nouveautés
 
+## 0.8.0
+- Texte sur courbe : lettres réparties régulièrement le long d'une ligne.
+- Boîte de texte : Entrée valide, Maj + Entrée va à la ligne.
+- Légende créée et mise à jour dès qu'un dessin est posé sur une planche ; elle n'oublie plus de symboles.
+- Le remplissage « Blocs » prend le symbole des galets ; le remplissage « Galets » est supprimé.
+
 ## 0.7.2
 - Les remplissages s'arrêtent aux parois et les suivent ; blocs et grains tiennent entièrement dans la galerie.
 - Taille des blocs et des grains réglable dans les propriétés du remplissage.

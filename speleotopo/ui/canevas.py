@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QPlainTextEdit, QWidget
 
 from .. import operations as op
 from .. import rendu
-from ..modele import PLAN, Element, Vue, est_plan, nouvel_id
+from ..modele import PLAN, Element, Vue, a_points, est_plan, nouvel_id, sur_courbe
 from ..rendu import Cache, Peintre, Repere
 
 VERT = "#138a4b"
@@ -269,7 +269,7 @@ class Edition(Canevas):
     # --- boîte de sélection ---
     def _boite_ecran(self):
         l = self.elements_sel()
-        if not l or (len(l) == 1 and l[0].genre not in ("texte", "point")):
+        if not l or (len(l) == 1 and a_points(l[0])):
             return None  # une ligne seule se modifie par ses points
         b = op.boite(l, self.echelle)
         r = QRectF(self.pixel((b[0], b[3])), self.pixel((b[2], b[1]))).normalized()
@@ -334,6 +334,7 @@ class Edition(Canevas):
             "selection": "Cliquer ou tracer un rectangle pour sélectionner (Ctrl : ajouter). Glisser : déplacer. Coins : agrandir. Rond : tourner. Double-clic : modifier un texte ou entrer dans un groupe.",
             "ligne": "Cliquer point par point, ou dessiner en maintenant le bouton. Entrée ou clic droit : terminer. Échap : quitter.",
             "aire": "Entourer largement la zone, même en débordant : le remplissage s'arrête aux parois. Entrée ou clic droit : fermer.",
+            "courbe": "Tracer la courbe que le texte doit suivre, point par point ou à main levée. Entrée ou clic droit : écrire le texte.",
             "point": "Cliquer pour poser le symbole ; glisser pour l'orienter.",
             "texte": "Cliquer à l'endroit du texte.",
             "fleche": "Cliquer ce qu'il faut désigner, puis l'endroit du texte.",
@@ -477,7 +478,7 @@ class Edition(Canevas):
     def editer_texte(self, e):
         """Ouvre la saisie sur un texte, une annotation, une cote ou l'étiquette d'un symbole."""
         self.fermer_editeur()
-        a = e.points[1] if e.genre == "fleche" else e.points[0]
+        a = e.points[1] if e.genre == "fleche" else e.points[len(e.points) // 2 if sur_courbe(e) else 0]
         h = (e.hauteur or 2.4 * e.taille * self.echelle / 1000) / self.metres(1)
 
         def valider(t):
@@ -503,11 +504,34 @@ class Edition(Canevas):
             self._ajouter("ligne", self.type_outil, pts[:-1] if ferme else pts, ferme=ferme, lisse=True)
         elif self.outil == "aire" and len(pts) > 2:
             self._ajouter("aire", self.type_outil, pts, ferme=True, lisse=True)
+        elif self.outil == "courbe" and len(pts) > 1:
+            self.ecrire_sur(pts)
         elif self.outil == "cheminement" and len(pts) > 1:
             d = self.station_proche(pts[0], .5)
             a = self.station_proche(pts[-1], .5)
             self.cheminement.emit(pts, d, a if a != d else "")
         self.update()
+
+    def ecrire_sur(self, pts, ligne=None):
+        """Texte réparti le long d'une courbe. `ligne` : ligne existante qu'il remplace."""
+        s = self.f.demander_texte()
+        if not s:
+            return
+        if ligne:
+            self.projet.memoriser()
+            n = Element(nouvel_id(), "texte", "texte", ligne.points, ligne.cadre, ligne.releve, texte=s, lisse=True,
+                        scan=ligne.scan)
+            self.projet.remplacer("elements", ligne.id, n)
+            self.change.emit()
+        else:
+            n = self._ajouter("texte", "texte", pts, texte=s, lisse=True)
+        self.texte_cree.emit()
+        self.choisir({n.id})
+
+    def texte_sur_ligne(self):
+        e = self.element_choisi()
+        if e and e.genre == "ligne":
+            self.ecrire_sur(e.points, e)
 
     def _changer_ligne(self, nouvelles):
         """Remplace la ligne sélectionnée par zéro, une ou plusieurs autres."""
@@ -527,7 +551,7 @@ class Edition(Canevas):
     def ajouter_point(self, p=None):
         """Nouveau point sur la ligne sélectionnée, à l'endroit du clic droit."""
         e, p = self.element_choisi(), p or self.ici
-        if not e or e.genre not in ("ligne", "aire") or p is None:
+        if not e or not a_points(e) or p is None:
             return
         pts = e.points + ((e.points[0],) if e.ferme else ())
         i = min(range(len(pts) - 1), key=lambda i: op.distance_segment(p, pts[i], pts[i + 1]))
@@ -570,7 +594,7 @@ class Edition(Canevas):
         o = self.outil
         if o == "selection":
             self._saisir(self.monde(ev.position()), ev.position(), bool(ev.modifiers() & Qt.ControlModifier))
-        elif o in ("ligne", "aire"):
+        elif o in ("ligne", "aire", "courbe"):
             self.points.append(p)
             self.trait = list(self.points)
         elif o == "cheminement":
@@ -637,13 +661,13 @@ class Edition(Canevas):
                                             complex(*self.monde(r.center())), complex(*p)))
                 return
         e = self.element_choisi()
-        if e and ajouter and e.genre not in ("texte", "point"):  # Ctrl : choisir plusieurs points
+        if e and ajouter and a_points(e):  # Ctrl : choisir plusieurs points
             i = min(range(len(e.points)), key=lambda i: math.dist(e.points[i], p))
             if math.dist(e.points[i], p) <= self.metres(7):
                 self.pts ^= {i}
                 self._annoncer()
                 return
-        if e and e.genre not in ("texte", "point") and not ajouter:
+        if e and a_points(e) and not ajouter:
             i = min(range(len(e.points)), key=lambda i: math.dist(e.points[i], p))
             if math.dist(e.points[i], p) <= self.metres(7):
                 if i not in self.pts:
@@ -667,7 +691,7 @@ class Edition(Canevas):
             self._commencer("deplacer", p)  # l'intérieur de la boîte déplace tout le lot
         else:
             # avec une ligne sélectionnée, le rectangle choisit ses points
-            ligne = e0 if (e0 := self.element_choisi()) and e0.genre not in ("texte", "point") else None
+            ligne = e0 if (e0 := self.element_choisi()) and a_points(e0) else None
             self.ligne_visee = (ligne, ajouter) if ligne else None
             if not ligne:
                 self.entre = ""

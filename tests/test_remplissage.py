@@ -78,7 +78,7 @@ def image(projet, cote=900):
     return im, rep
 
 
-@pytest.mark.parametrize("type_", ["blocs", "sable", "eboulis", "galets", "argile", "eau", "neige"])
+@pytest.mark.parametrize("type_", ["blocs", "sable", "eboulis", "argile", "eau", "neige"])
 def test_aucun_symbole_ne_touche_dehors(app, type_):
     """Contrôle sur l'image : pas un pixel de remplissage hors de la galerie."""
     p = Projet()
