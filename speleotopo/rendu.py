@@ -782,8 +782,10 @@ def _habillage_vue(pt, v: Vue, r: QRectF, lettre, feuille_parent, deco, calee=Tr
     if calee:
         _deco_barre(pt, v, r, y, fin, deco)
     if est_plan(v.cadre):
-        deco("nord:" + v.id, QRectF(r.right() - 8.6, r.top() + 4, 5.2, 15.4),
-             lambda: _nord(pt, r.right() - 6, r.top() + 4))
+        g = max(.5, min(1.0, min(r.width(), r.height()) / 100))  # plus petite dans une petite vue
+        d = 2 * RAYON_ROSE * g
+        rose = QRectF(r.right() - 2 - d, r.top() + 2, d, d)
+        deco("nord:" + v.id, rose, lambda: _nord(pt, rose.center().x(), rose.center().y(), g))
 
 
 def _deco_barre(pt, v, r, y, fin, deco):
@@ -809,14 +811,56 @@ def _barre_echelle(pt, droite, y, echelle, largeur):
     pt.texte(x - 1, y, "0", 2.2, ancre="d")
 
 
-def _nord(pt, x, y):
-    for s, f in ((1, "white"), (-1, NOIR)):
-        p = QPainterPath(QPointF(x, y))
-        p.lineTo(x + s * 2.6, y + 11)
-        p.lineTo(x, y + 8.8)
+RAYON_ROSE = 11.6  # mm, degrés compris
+
+
+def _nord(pt, x, y, g=1.0):
+    """Rose des vents graduée, centrée en (x, y) : azimuts dans le sens horaire depuis le nord."""
+    def pos(a, r):
+        t = math.radians(a)
+        return QPointF(x + g * r * math.sin(t), y - g * r * math.cos(t))
+
+    def disque(r, ep, fond=None):
+        p = QPainterPath()
+        p.addEllipse(QPointF(x, y), g * r, g * r)
+        pt.tracer(p, NOIR, ep * g, fond=fond)
+
+    def ecrire(a, r, s, h, droit=False, gras=False):
+        """Texte centré à l'azimut a, couché sur le cercle et jamais à l'envers."""
+        tourne = 0 if droit else a if a <= 90 or a >= 270 else a - 180
+        t, c = math.radians(tourne), pos(a, r)
+        h *= g
+        pt.texte(c.x() - h / 2 * math.sin(t), c.y() + h / 2 * math.cos(t), s, h, gras=gras, angle=tourne, ancre="c")
+
+    p = QPainterPath()
+    p.addEllipse(QPointF(x, y), g * RAYON_ROSE, g * RAYON_ROSE)
+    pt.tracer(p, NOIR, 0, fond="white")
+    disque(9.3, .3)
+    disque(8.5, .12)
+    p = QPainterPath()  # couronne : une case noire sur deux, tous les 15°
+    for a in range(0, 360, 30):
+        p.moveTo(pos(a, 8.5))
+        for b in range(0, 16, 3):
+            p.lineTo(pos(a + b, 9.3))
+        for b in range(15, -1, -3):
+            p.lineTo(pos(a + b, 8.5))
         p.closeSubpath()
-        pt.tracer(p, NOIR, .2, fond=f)
-    pt.texte(x, y + 15, "N", 3, gras=True, ancre="c", halo=True)
+    pt.tracer(p, NOIR, 0, fond=NOIR)
+    for a in range(0, 360, 45):
+        ecrire(a, 10.6, f"{a}°", 1.35)
+    # étoile : chaque branche a une face noire et une face blanche
+    for decalage, long in ((45, 3.7), (0, 5.4)):
+        for a in range(decalage, 360, 90):
+            for cote, fond in ((-45, NOIR), (45, "white")):
+                p = QPainterPath(QPointF(x, y))
+                p.lineTo(pos(a, long))
+                p.lineTo(pos(a + cote, 1.45))
+                p.closeSubpath()
+                pt.tracer(p, NOIR, .12 * g, fond=fond)
+    for a, s in ((0, "N"), (90, "E"), (180, "S"), (270, "O")):
+        ecrire(a, 7.0, s, 2.3 if s == "N" else 1.7, droit=True, gras=True)
+    for a, s in ((45, "NE"), (135, "SE"), (225, "SO"), (315, "NO")):
+        ecrire(a, 6.5, s, 1.15)
 
 
 def _legende(pt, projet, pl, deco):

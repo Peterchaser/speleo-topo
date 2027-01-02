@@ -1,5 +1,8 @@
 # Nouveautés
 
+## 0.9.1
+- Rose des vents graduée en degrés à la place de la flèche du nord.
+
 ## 0.9.0
 - Textes, symboles et remplissages gardent sur les planches la même taille, par rapport au dessin, que dans l'espace de dessin.
 - « Régler l'échelle » ne rend plus les textes énormes ; les projets déjà touchés se corrigent à l'ouverture.
